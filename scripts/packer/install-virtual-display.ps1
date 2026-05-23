@@ -51,22 +51,12 @@ Set-ItemProperty -Path "C:\VirtualDisplayDriver\vdd_settings.xml" -Name IsReadOn
 Set-ItemProperty -Path "C:\VirtualDisplayDriver\option.txt" -Name IsReadOnly -Value $true
 Set-ItemProperty -Path "C:\IddSampleDriver\option.txt" -Name IsReadOnly -Value $true
 
-Write-Host "Fetching latest Virtual Display Driver from GitHub..."
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$githubApiUrl = "https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest"
-$release = Invoke-RestMethod -Uri $githubApiUrl -UseBasicParsing
-$asset = $release.assets | Where-Object { $_.name -like "*Driver.Only.zip" -and $_.name -like "*x64*" }
+# Fetch the stable certified Microsoft-signed Virtual Display Driver release
+$downloadUrl = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.5.2/Signed-Driver-v24.12.24-x64.zip"
 
-if ($null -eq $asset) {
-    # Fallback to a known stable download URL if parsing latest fails
-    Write-Warning "Could not find x64 Driver.Only zip in latest release. Trying specific fallback version..."
-    $downloadUrl = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/v2.3.0/VirtualDisplayDriver-x64.Driver.Only.zip"
-} else {
-    $downloadUrl = $asset.browser_download_url
-}
-
-Write-Host "Downloading driver from $downloadUrl..."
+Write-Host "Downloading signed display driver from $downloadUrl..."
 $zipPath = "C:\temp\driver.zip"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
 
 Write-Host "Extracting driver zip to C:\VirtualDisplayDriver..."
