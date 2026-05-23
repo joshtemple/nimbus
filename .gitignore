@@ -1,0 +1,14 @@
+# Terraform local directories
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.backup
+tfplan
+tfplan.binary
+
+# Packer cache
+packer_cache/
+
+# OS/System files
+.DS_Store
+Thumbs.db

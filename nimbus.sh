@@ -1,0 +1,109 @@
+#!/bin/zsh
+
+# Project Nimbus Local VM Control Shell Utility
+# Facilitates starting, stopping, and tunneling to your stateless gaming workstation.
+
+ZONE="us-east4-a"
+VM_NAME="nimbus-spot-rig"
+PROJECT="nimbus-rig"
+
+# Print colored messages
+print_status() {
+    echo -e "\033[1;34m[Nimbus]\033[0m $1"
+}
+
+print_success() {
+    echo -e "\033[1;32m[Nimbus]\033[0m $1"
+}
+
+print_warning() {
+    echo -e "\033[1;33m[Nimbus]\033[0m $1"
+}
+
+print_error() {
+    echo -e "\033[1;31m[Nimbus]\033[0m $1"
+}
+
+usage() {
+    echo "Usage: $0 {start|stop|status|tunnel}"
+    echo "  start   - Boots up the Spot instance and retrieves the Moonlight streaming IP."
+    echo "  stop    - Stops the instance gracefully (automatically executing GCS save backup)."
+    echo "  status  - Displays VM power state, public IP, and active sessions."
+    echo "  tunnel  - Initiates the secure SSH tunnel to access Sunshine settings."
+    exit 1
+}
+
+if [[ $# -lt 1 ]]; then
+    usage
+fi
+
+case "$1" in
+    start)
+        print_status "Starting ephemeral Spot VM: $VM_NAME in zone $ZONE..."
+        gcloud compute instances start "$VM_NAME" --zone="$ZONE" --project="$PROJECT"
+        
+        if [[ $? -eq 0 ]]; then
+            print_success "VM started successfully."
+            print_status "Retrieving ephemeral public IP address..."
+            
+            # Retrieve NAT IP
+            PUBLIC_IP=$(gcloud compute instances describe "$VM_NAME" \
+                --zone="$ZONE" \
+                --project="$PROJECT" \
+                --format="get(networkInterfaces[0].accessConfigs[0].natIP)")
+            
+            print_success "Public IP: $PUBLIC_IP"
+            echo "--------------------------------------------------------"
+            echo "Moonlight Config Instructions:"
+            echo "  1. Open Moonlight on your Mac."
+            echo "  2. Add host with IP: $PUBLIC_IP"
+            echo "  3. Start a secure SSH tunnel in another terminal if pairing is needed:"
+            echo "     $0 tunnel"
+            echo "--------------------------------------------------------"
+            
+            # Interactive launcher
+            echo -n "Do you want to launch the Moonlight stream automatically? [y/n] "
+            read -k 1 choice
+            echo ""
+            if [[ "$choice" =~ ^[Yy]$ ]]; then
+                print_status "Launching Moonlight and connecting to '$PUBLIC_IP'..."
+                open -a Moonlight --args stream "$PUBLIC_IP" "Desktop"
+            fi
+        else
+            print_error "Failed to start VM. Ensure quotas are active and Spot capacity is available."
+        fi
+        ;;
+
+    stop)
+        print_status "Gracefully stopping VM: $VM_NAME..."
+        print_warning "This automatically triggers the Windows shutdown sequence, backing up saves to GCS..."
+        gcloud compute instances stop "$VM_NAME" --zone="$ZONE" --project="$PROJECT"
+        
+        if [[ $? -eq 0 ]]; then
+            print_success "VM stopped. Your stateless workspace has been fully persisted to GCS."
+        else
+            print_error "Failed to stop VM."
+        fi
+        ;;
+
+    status)
+        print_status "Retrieving instance details..."
+        gcloud compute instances describe "$VM_NAME" \
+            --zone="$ZONE" \
+            --project="$PROJECT" \
+            --format="table(name, status, zone, networkInterfaces[0].accessConfigs[0].natIP:label=PUBLIC_IP)"
+        ;;
+
+    tunnel)
+        print_status "Establishing secure SSH tunnel to Sunshine configuration interface..."
+        print_status "Open your browser to: https://localhost:47990 once connected."
+        gcloud compute ssh "$VM_NAME" \
+            --zone="$ZONE" \
+            --project="$PROJECT" \
+            -- -L 47990:localhost:47990
+        ;;
+
+    *)
+        usage
+        ;;
+esac

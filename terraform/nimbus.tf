@@ -1,0 +1,95 @@
+# 1. Dedicated Service Account for the Gaming VM
+resource "google_service_account" "gaming_sa" {
+  account_id   = "nimbus-gaming-sa"
+  display_name = "Nimbus Cloud Gaming Service Account"
+}
+
+# Grant the service account admin access to the Nimbus state and storage bucket
+resource "google_storage_bucket_iam_member" "sa_storage_admin" {
+  bucket = var.bucket_name
+  role   = "roles/storage.objectAdmin"
+  member = "serviceAccount:${google_service_account.gaming_sa.email}"
+}
+
+# 2. Firewall Rules for Sunshine, Moonlight, RDP, and WinRM
+resource "google_compute_firewall" "sunshine_firewall" {
+  name    = "allow-nimbus-gaming-stream"
+  network = "default"
+
+  allow {
+    protocol = "tcp"
+    # 47984, 47989, 48010: Sunshine/Moonlight Control & Streaming
+    # 3389: Remote Desktop Protocol (RDP) for debugging
+    # 5985, 5986: WinRM for remote management / Packer bootstrapping
+    ports    = ["47984", "47989", "48010", "3389", "5985", "5986"]
+  }
+
+  allow {
+    protocol = "udp"
+    # 47998, 47999, 48000, 48002, 48010: Sunshine/Moonlight Audio/Video streaming & control
+    ports    = ["47998", "47999", "48000", "48002", "48010"]
+  }
+
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = ["nimbus-stream"]
+}
+
+# 3. The Ephemeral Gaming VM Instance
+resource "google_compute_instance" "gaming_vm" {
+  name         = "nimbus-spot-rig"
+  machine_type = var.machine_type
+  zone         = var.zone
+  tags         = ["nimbus-stream"]
+
+  # Enable Spot VM scheduling to minimize costs by 60-90%
+  scheduling {
+    provisioning_model          = "SPOT"
+    preemptible                 = true
+    automatic_restart           = false
+    instance_termination_action = "STOP"
+  }
+
+  # NVIDIA L4 GPU accelerator
+  guest_accelerator {
+    type  = "nvidia-l4"
+    count = 1
+  }
+
+  # Boot disk using custom image family built by Packer
+  boot_disk {
+    initialize_params {
+      image = "projects/${var.project}/global/images/family/${var.image_family}"
+      size  = 50
+      type  = "pd-balanced"
+    }
+  }
+
+  # 2x 375GB Local NVMe SSDs to be striped for stateless game storage (high IOPS)
+  scratch_disk {
+    interface = "NVME"
+  }
+  scratch_disk {
+    interface = "NVME"
+  }
+
+  # Assign instance to the default VPC and request an ephemeral public IP for direct streaming
+  network_interface {
+    network = "default"
+    access_config {
+      # Ephemeral public IP
+    }
+  }
+
+  # Attach service account with full scope access (permissions controlled granularly via IAM)
+  service_account {
+    email  = google_service_account.gaming_sa.email
+    scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+  }
+
+  # VM metadata for startup and shutdown execution
+  metadata = {
+    bucket-name                 = var.bucket_name
+    windows-startup-script-ps1  = file("${path.module}/../scripts/lifecycle/nimbus-startup.ps1")
+    windows-shutdown-script-ps1 = file("${path.module}/../scripts/lifecycle/nimbus-shutdown.ps1")
+  }
+}

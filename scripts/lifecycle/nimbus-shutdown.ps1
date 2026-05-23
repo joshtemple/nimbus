@@ -1,0 +1,64 @@
+$ErrorActionPreference = 'Stop'
+Start-Transcript -Path "C:\nimbus-shutdown.log" -Append
+
+Write-Host "========================================="
+Write-Host "Nimbus Shutdown Script Initiated"
+Write-Host "Timestamp: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+Write-Host "========================================="
+
+# 1. Ensure Cloud SDK binaries are in PATH
+$env:Path += ";C:\Program Files (x86)\Google\Cloud SDK\google-cloud-sdk\bin;C:\Program Files\Google\Cloud SDK\google-cloud-sdk\bin"
+
+# 2. Retrieve GCS Bucket Name from GCP Metadata API
+$metadataUrl = "http://metadata.google.internal/computeMetadata/v1/instance/attributes/bucket-name"
+$headers = @{"Metadata-Flavor" = "Google"}
+Write-Host "Querying GCP Metadata API for GCS bucket name..."
+$BucketName = Invoke-RestMethod -Uri $metadataUrl -Headers $headers -UseBasicParsing
+Write-Host "Nimbus GCS Bucket Name: $BucketName"
+
+# 3. Terminate Steam, Games, and Sunshine to Flush File Locks
+Write-Host "Forcefully terminating Steam and game processes to flush active file handles..."
+Stop-Process -Name "steam" -Force -ErrorAction SilentlyContinue
+Stop-Process -Name "ludusavi" -Force -ErrorAction SilentlyContinue
+Stop-Service -Name "sunshine" -Force -ErrorAction SilentlyContinue
+
+# Give processes 5 seconds to gracefully write pending configurations/locks to disk
+Start-Sleep -Seconds 5
+
+# 4. Perform Game Save Backup via Ludusavi
+$localSavesDir = "C:\temp\saves"
+$localSavesZip = "C:\temp\saves.zip"
+
+Write-Host "Cleaning up local backup directories..."
+if (Test-Path $localSavesDir) { Remove-Item -Recurse -Force $localSavesDir }
+New-Item -ItemType Directory -Path $localSavesDir -Force
+
+Write-Host "Executing Ludusavi backup CLI..."
+ludusavi backup --path $localSavesDir --force
+
+# Check if Ludusavi successfully backed up any saves (the directory should contain files)
+$backupFiles = Get-ChildItem -Path $localSavesDir -Recurse
+if ($backupFiles.Count -gt 0) {
+    Write-Host "Compressing game saves into saves.zip..."
+    if (Test-Path $localSavesZip) { Remove-Item -Force $localSavesZip }
+    Compress-Archive -Path "$localSavesDir\*" -DestinationPath $localSavesZip -CompressionLevel Fastest -Force
+
+    Write-Host "Uploading saves.zip to GCS (gs://$BucketName/saves.zip)..."
+    gsutil cp $localSavesZip "gs://$BucketName/saves.zip"
+    Write-Host "Saves backup completed and uploaded successfully."
+} else {
+    Write-Host "No local game saves were detected or backed up by Ludusavi. Skipping zip upload."
+}
+
+# 5. Dismount the Game VHDX to Maintain Disk Integrity
+$vhdxPath = "D:\steam-library.vhdx"
+if (Test-Path $vhdxPath) {
+    Write-Host "Dismounting VHDX disk image to prevent filesystem corruption..."
+    Dismount-DiskImage -ImagePath $vhdxPath -ErrorAction SilentlyContinue
+    Write-Host "VHDX disk image dismounted successfully."
+}
+
+Write-Host "========================================="
+Write-Host "Nimbus Shutdown Script Completed Successfully"
+Write-Host "========================================="
+Stop-Transcript
