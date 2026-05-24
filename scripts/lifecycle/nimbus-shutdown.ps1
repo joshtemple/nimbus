@@ -44,7 +44,7 @@ if ($backupFiles.Count -gt 0) {
     Compress-Archive -Path "$localSavesDir\*" -DestinationPath $localSavesZip -CompressionLevel Fastest -Force
 
     Write-Host "Uploading saves.zip to GCS (gs://$BucketName/saves.zip)..."
-    gsutil cp $localSavesZip "gs://$BucketName/saves.zip"
+    gcloud storage cp $localSavesZip "gs://$BucketName/saves.zip"
     Write-Host "Saves backup completed and uploaded successfully."
 } else {
     Write-Host "No local game saves were detected or backed up by Ludusavi. Skipping zip upload."

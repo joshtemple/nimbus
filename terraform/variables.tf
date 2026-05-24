@@ -19,13 +19,19 @@ variable "zone" {
 variable "bucket_name" {
   type        = string
   description = "The name of the GCS bucket for game state and binaries."
-  default     = "nimbus-rig-state"
+  default     = "nimbus-rig-data"
+}
+
+variable "tfstate_bucket_name" {
+  type        = string
+  description = "The name of the GCS bucket for Terraform remote state."
+  default     = "nimbus-rig-tfstate"
 }
 
 variable "machine_type" {
   type        = string
   description = "The machine type for the gaming instance (must support G2 GPU instance types)."
-  default     = "g2-standard-4"
+  default     = "g2-standard-8"
 }
 
 variable "image_family" {

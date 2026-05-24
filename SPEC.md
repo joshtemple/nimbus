@@ -20,10 +20,14 @@ gcloud services enable compute.googleapis.com
 gcloud services enable storage.googleapis.com
 gcloud services enable iam.googleapis.com
 
-Bootstrap State Bucket: The Terraform state and gaming data will reside in a single globally unique bucket (nimbus-rig-state). Create it with versioning enabled:
+Bootstrap GCS Buckets: The Terraform remote state and the ephemeral gaming data will reside in two separate GCS buckets to maximize speed and efficiency:
+1. `nimbus-rig-tfstate` (with versioning enabled, for Terraform remote state security).
+2. `nimbus-rig-data` (with versioning disabled, for game binaries and saves, allowing safe parallel composite uploads).
 
-gcloud storage buckets create gs://nimbus-rig-state --project=nimbus-rig --location=us-east4
-gcloud storage buckets update gs://nimbus-rig-state --versioning
+gcloud storage buckets create gs://nimbus-rig-tfstate --project=nimbus-rig --location=us-east4
+gcloud storage buckets update gs://nimbus-rig-tfstate --versioning
+
+gcloud storage buckets create gs://nimbus-rig-data --project=nimbus-rig --location=us-east4
 
 3. Architecture & Components
 
@@ -62,7 +66,7 @@ This Terraform configuration provisions a dedicated service account, opens neces
 ```hcl
 terraform {
   backend "gcs" {
-    bucket = "nimbus-rig-state"
+    bucket = "nimbus-rig-tfstate"
     prefix = "terraform/state"
   }
 }
@@ -80,7 +84,7 @@ resource "google_service_account" "gaming_sa" {
 }
 
 resource "google_storage_bucket_iam_member" "sa_storage_admin" {
-  bucket = "nimbus-rig-state"
+  bucket = "nimbus-rig-data"
   role   = "roles/storage.objectAdmin"
   member = "serviceAccount:${google_service_account.gaming_sa.email}"
 }
@@ -146,7 +150,7 @@ resource "google_compute_instance" "gaming_vm" {
   }
 
   metadata = {
-    bucket-name                   = "nimbus-rig-state"
+    bucket-name                   = "nimbus-rig-data"
     windows-startup-script-ps1    = file("nimbus-startup.ps1")
     windows-shutdown-script-ps1   = file("nimbus-shutdown.ps1")
   }

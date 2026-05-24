@@ -7,7 +7,7 @@ terraform {
     }
   }
   backend "gcs" {
-    bucket = "nimbus-rig-state"
+    bucket = "nimbus-rig-tfstate"
     prefix = "terraform/state"
   }
 }

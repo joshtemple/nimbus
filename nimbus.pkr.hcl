@@ -7,10 +7,15 @@ packer {
   }
 }
 
+variable "zone" {
+  type    = string
+  default = "us-east4-a"
+}
+
 source "googlecompute" "nimbus_base" {
   project_id          = "nimbus-rig"
   source_image_family = "windows-2022"
-  zone                = "us-east1-b"
+  zone                = var.zone
   machine_type        = "g2-standard-4"
   on_host_maintenance = "TERMINATE"
   communicator        = "winrm"
@@ -35,6 +40,7 @@ build {
 
   provisioner "powershell" {
     scripts = [
+      "./scripts/packer/install-virtual-display.ps1",
       "./scripts/packer/install-nvidia-grid.ps1"
     ]
   }
@@ -45,12 +51,14 @@ build {
 
   provisioner "powershell" {
     scripts = [
-      "./scripts/packer/install-choco-packages.ps1",
-      "./scripts/packer/install-virtual-display.ps1"
+      "./scripts/packer/install-choco-packages.ps1"
     ]
   }
 
   provisioner "powershell" {
-    inline = ["GCESysprep -NoShutdown"]
+    inline = [
+      "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\ServerManager' -Name 'DoNotOpenServerManagerAtLogon' -Value 1 -Force",
+      "GCESysprep -NoShutdown"
+    ]
   }
 }

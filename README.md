@@ -31,7 +31,7 @@ nimbus/
 ## ⚡ Technical Highlights
 
 ### 🚀 Decoupled Stateless Gaming
-Standard cloud gaming VM storage is expensive (~$30–$50/month). Project Nimbus decouples game data into a **Standard GCS bucket (`gs://nimbus-rig-state`)**, resting at **~$5/month**.
+Standard cloud gaming VM storage is expensive (~$30–$50/month). Project Nimbus decouples game data into a **Standard GCS bucket (`gs://nimbus-rig-data`)**, resting at **~$5/month**.
 *   **Immutable Data**: Games are stored in a virtual disk (`steam-library.vhdx`). It is hydrated at multi-gigabit speeds on boot, and is *never* uploaded on standard shutdowns. Egress cost: **$0.00**.
 *   **Mutable Data**: Save games are automatically backed up using **Ludusavi** to a lightweight ZIP (`saves.zip`) on shutdown.
 
@@ -69,9 +69,12 @@ Use the custom local CLI script `nimbus.sh` to manage your gaming lifecycle from
 
 ### Phase 1: GCS Bootstrapping
 ```bash
-# Create the state and data storage bucket in us-east4
-gcloud storage buckets create gs://nimbus-rig-state --project=nimbus-rig --location=us-east4
-gcloud storage buckets update gs://nimbus-rig-state --versioning
+# Create the Terraform Remote State bucket (with versioning)
+gcloud storage buckets create gs://nimbus-rig-tfstate --project=nimbus-rig --location=us-east4
+gcloud storage buckets update gs://nimbus-rig-tfstate --versioning
+
+# Create the Game Data & Saves bucket (without versioning)
+gcloud storage buckets create gs://nimbus-rig-data --project=nimbus-rig --location=us-east4
 ```
 
 ### Phase 2: Packer Golden Image Bake

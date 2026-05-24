@@ -1,5 +1,10 @@
 $ErrorActionPreference = 'Stop'
-Start-Transcript -Path "C:\save-vhdx.log" -Append
+try {
+    if (!(Test-Path "C:\temp")) { New-Item -ItemType Directory -Path "C:\temp" -Force | Out-Null }
+    Start-Transcript -Path "C:\temp\save-vhdx.log" -Append
+} catch {
+    Write-Warning "Could not start transcript logging: $_"
+}
 
 Write-Host "========================================="
 Write-Host "Nimbus Manual Game VHDX Save Utility"
@@ -22,6 +27,9 @@ Stop-Process -Name "steam" -Force -ErrorAction SilentlyContinue
 Stop-Process -Name "ludusavi" -Force -ErrorAction SilentlyContinue
 Stop-Service -Name "sunshine" -Force -ErrorAction SilentlyContinue
 
+Write-Host "Forcefully terminating any active game or library processes on drive E:\ to release active file locks..."
+Get-Process | Where-Object { $_.Path -like "E:\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+
 Write-Host "Waiting 5 seconds for filesystem locks to clear..."
 Start-Sleep -Seconds 5
 
@@ -40,8 +48,8 @@ if (Test-Path $vhdxPath) {
 $gcsVhdxPath = "gs://$BucketName/steam-library.vhdx"
 Write-Host "Uploading steam-library.vhdx to GCS bucket ($gcsVhdxPath)..."
 Write-Host "Note: This upload may take several minutes depending on the file size."
-# Using multi-threaded copy for maximum upload speed
-gsutil -m cp $vhdxPath $gcsVhdxPath
+# gcloud storage handles parallel/multi-threaded copy automatically for peak performance
+gcloud storage cp $vhdxPath $gcsVhdxPath
 
 # 6. Re-mount the VHDX so gaming can continue
 Write-Host "Re-mounting VHDX disk image..."
@@ -64,4 +72,4 @@ Start-Service -Name "sunshine" -ErrorAction SilentlyContinue
 Write-Host "========================================="
 Write-Host "Game VHDX Persistent Save Utility Finished"
 Write-Host "========================================="
-Stop-Transcript
+try { Stop-Transcript } catch {}

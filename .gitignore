@@ -12,3 +12,9 @@ packer_cache/
 # OS/System files
 .DS_Store
 Thumbs.db
+
+# Sensitive credentials
+.password
+
+# Local agent metadata
+.agents/

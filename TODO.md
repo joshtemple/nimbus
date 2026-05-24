@@ -1,0 +1,3 @@
+ - [ ] Stop launching Server Manager on boot
+ - [ ] Fix resolution
+ - [ ] Start script launches Moonlight but I have to enter the server URL manually, it doesn't start streaming

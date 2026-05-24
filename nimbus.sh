@@ -95,12 +95,13 @@ case "$1" in
         ;;
 
     tunnel)
-        print_status "Establishing secure SSH tunnel to Sunshine configuration interface..."
-        print_status "Open your browser to: https://localhost:47990 once connected."
-        gcloud compute ssh "$VM_NAME" \
+        print_status "Establishing secure IAP tunnel to Sunshine configuration interface..."
+        print_status "Once running, open your browser to: https://localhost:47990"
+        print_status "Press Ctrl+C to terminate the tunnel when finished."
+        gcloud compute start-iap-tunnel "$VM_NAME" 47990 \
+            --local-host-port=localhost:47990 \
             --zone="$ZONE" \
-            --project="$PROJECT" \
-            -- -L 47990:localhost:47990
+            --project="$PROJECT"
         ;;
 
     *)

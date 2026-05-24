@@ -21,16 +21,31 @@ resource "google_compute_firewall" "sunshine_firewall" {
     # 47984, 47989, 48010: Sunshine/Moonlight Control & Streaming
     # 3389: Remote Desktop Protocol (RDP) for debugging
     # 5985, 5986: WinRM for remote management / Packer bootstrapping
-    ports    = ["47984", "47989", "48010", "3389", "5985", "5986"]
+    ports = ["47984", "47989", "48010", "3389", "5985", "5986"]
   }
 
   allow {
     protocol = "udp"
     # 47998, 47999, 48000, 48002, 48010: Sunshine/Moonlight Audio/Video streaming & control
-    ports    = ["47998", "47999", "48000", "48002", "48010"]
+    ports = ["47998", "47999", "48000", "48002", "48010"]
   }
 
   source_ranges = ["0.0.0.0/0"]
+  target_tags   = ["nimbus-stream"]
+}
+
+# Allow IAP Tunneling to the Sunshine Web UI (highly secure, non-public)
+resource "google_compute_firewall" "iap_sunshine_firewall" {
+  name    = "allow-nimbus-iap-sunshine"
+  network = "default"
+
+  allow {
+    protocol = "tcp"
+    # 47990: Sunshine HTTPS Web UI
+    ports = ["47990"]
+  }
+
+  source_ranges = ["35.235.240.0/20"]
   target_tags   = ["nimbus-stream"]
 }
 
@@ -64,10 +79,7 @@ resource "google_compute_instance" "gaming_vm" {
     }
   }
 
-  # 2x 375GB Local NVMe SSDs to be striped for stateless game storage (high IOPS)
-  scratch_disk {
-    interface = "NVME"
-  }
+  # 1x 375GB Local NVMe SSD for stateless game storage (high IOPS)
   scratch_disk {
     interface = "NVME"
   }
@@ -86,10 +98,11 @@ resource "google_compute_instance" "gaming_vm" {
     scopes = ["https://www.googleapis.com/auth/cloud-platform"]
   }
 
-  # VM metadata for startup and shutdown execution
+  # VM metadata for startup, shutdown, and helper script execution
   metadata = {
     bucket-name                 = var.bucket_name
     windows-startup-script-ps1  = file("${path.module}/../scripts/lifecycle/nimbus-startup.ps1")
     windows-shutdown-script-ps1 = file("${path.module}/../scripts/lifecycle/nimbus-shutdown.ps1")
+    save-vhdx-script            = file("${path.module}/../scripts/lifecycle/save-vhdx.ps1")
   }
 }
