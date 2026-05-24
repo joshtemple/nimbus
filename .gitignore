@@ -17,4 +17,14 @@ Thumbs.db
 .password
 
 # Local agent metadata
-.agents/
+!.agents/
+
+# Python Virtual Environment
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+

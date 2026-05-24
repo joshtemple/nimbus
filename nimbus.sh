@@ -25,11 +25,12 @@ print_error() {
 }
 
 usage() {
-    echo "Usage: $0 {start|stop|status|tunnel}"
+    echo "Usage: $0 {start|stop|status|tunnel|debug}"
     echo "  start   - Boots up the Spot instance and retrieves the Moonlight streaming IP."
     echo "  stop    - Stops the instance gracefully (automatically executing GCS save backup)."
     echo "  status  - Displays VM power state, public IP, and active sessions."
     echo "  tunnel  - Initiates the secure SSH tunnel to access Sunshine settings."
+    echo "  debug   - Launches the diagnostic suite (run with --help for options)."
     exit 1
 }
 
@@ -77,7 +78,7 @@ case "$1" in
     stop)
         print_status "Gracefully stopping VM: $VM_NAME..."
         print_warning "This automatically triggers the Windows shutdown sequence, backing up saves to GCS..."
-        gcloud compute instances stop "$VM_NAME" --zone="$ZONE" --project="$PROJECT"
+        gcloud compute instances stop "$VM_NAME" --zone="$ZONE" --project="$PROJECT" --discard-local-ssd=true
         
         if [[ $? -eq 0 ]]; then
             print_success "VM stopped. Your stateless workspace has been fully persisted to GCS."
@@ -102,6 +103,34 @@ case "$1" in
             --local-host-port=localhost:47990 \
             --zone="$ZONE" \
             --project="$PROJECT"
+        ;;
+
+    debug)
+        shift
+        SCRIPT_DIR=$(dirname "$0")
+        
+        # Get active IP
+        PUBLIC_IP=$(gcloud compute instances describe "$VM_NAME" \
+            --zone="$ZONE" \
+            --project="$PROJECT" \
+            --format="get(networkInterfaces[0].accessConfigs[0].natIP)" 2>/dev/null)
+            
+        if [[ -z "$PUBLIC_IP" ]]; then
+            print_error "VM is not running or does not have a public IP active. Please start it first using: $0 start"
+            exit 1
+        fi
+        
+        # Read password
+        PASSWORD_FILE="$SCRIPT_DIR/.password"
+        if [[ -f "$PASSWORD_FILE" ]]; then
+            PASSWORD=$(cat "$PASSWORD_FILE")
+        else
+            print_error "Password file not found at $PASSWORD_FILE"
+            exit 1
+        fi
+        
+        # Run diagnostic tool
+        uv run python3 "$SCRIPT_DIR/scripts/nimbus-debug.py" --host "$PUBLIC_IP" --password "$PASSWORD" "$@"
         ;;
 
     *)

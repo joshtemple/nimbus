@@ -1,0 +1,8 @@
+[project]
+name = "nimbus"
+version = "0.1.0"
+description = "Project Nimbus Control & Diagnostics Suite"
+requires-python = ">=3.9"
+dependencies = [
+    "pywinrm>=0.4.3",
+]
