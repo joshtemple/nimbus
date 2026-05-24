@@ -16,9 +16,6 @@ Thumbs.db
 # Sensitive credentials
 .password
 
-# Local agent metadata
-!.agents/
-
 # Python Virtual Environment
 .venv/
 
