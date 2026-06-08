@@ -3,6 +3,7 @@ import sys
 import argparse
 import time
 import base64
+import textwrap
 
 # Color/Symbol definitions for a premium CLI look
 C_RESET = "\033[0m"
@@ -43,6 +44,48 @@ def run_ps(session, cmd_string):
     except Exception as e:
         return "", str(e), -1
 
+# Helper to write a local text block to a remote file in safe, small chunks
+def write_remote_file(session, remote_path, content):
+    try:
+        # Ensure remote directory exists
+        run_ps(session, f"New-Item -ItemType Directory -Path (Split-Path '{remote_path}') -Force | Out-Null")
+        # Clear or create the file
+        run_ps(session, f"Set-Content -Path '{remote_path}' -Value '' -Force")
+        
+        # Split content into safe lines and append in small base64 batches
+        lines = content.splitlines()
+        batch = []
+        batch_len = 0
+        
+        for line in lines:
+            if batch_len + len(line) > 1000:
+                batch_str = "\n".join(batch) + "\n"
+                b64_batch = base64.b64encode(batch_str.encode('utf-8')).decode('utf-8')
+                cmd = f"""
+                $b64 = '{b64_batch}'
+                $bytes = [System.Convert]::FromBase64String($b64)
+                $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+                Add-Content -Path '{remote_path}' -Value $text -NoNewline
+                """
+                run_ps(session, cmd)
+                batch = []
+                batch_len = 0
+            batch.append(line)
+            batch_len += len(line) + 1
+            
+        if batch:
+            batch_str = "\n".join(batch) + "\n"
+            b64_batch = base64.b64encode(batch_str.encode('utf-8')).decode('utf-8')
+            cmd = f"""
+            $b64 = '{b64_batch}'
+            $bytes = [System.Convert]::FromBase64String($b64)
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+            Add-Content -Path '{remote_path}' -Value $text -NoNewline
+            """
+            run_ps(session, cmd)
+    except Exception as e:
+        print(f"{SYM_WARNING} Error writing remote file: {e}")
+
 # Diagnose base connectivity and VM status
 def diag_status(session, host):
     print_header("VM Connectivity & Baseline Diagnostics")
@@ -55,7 +98,7 @@ def diag_status(session, host):
     stdout, stderr, code = run_ps(session, "Get-Date -Format 'yyyy-MM-dd HH:mm:ss K'")
     latency = (time.time() - start_time) * 1000
     
-    if code != 0 or stderr:
+    if code != 0:
         print(f"{SYM_ERROR} WinRM connection failed.")
         print(f"Details: {stderr or 'Unknown status code'}")
         return False
@@ -145,31 +188,31 @@ def diag_audio(session):
     # 3. WASAPI Endpoint Enumeration (via C# Add-Type payload)
     print_sub_header("WASAPI Active Endpoints (Direct COM Query)")
     
-    wasapi_csharp = """
+    wasapi_csharp = textwrap.dedent("""
     $code = @"
     using System;
     using System.Runtime.InteropServices;
 
     namespace WASAPIDiag {
-        [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IMMDeviceEnumerator {
-            int EnumAudioEndpoints(int dataFlow, int stateMask, out IMMDeviceCollection ppDevices);
-            int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
-            int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
+            int EnumAudioEndpoints(int d, int s, out IMMDeviceCollection pp);
+            int GetDefaultAudioEndpoint(int d, int r, out IMMDevice pp);
+            int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice pp);
         }
 
-        [Guid("0BD7A1CE-141A-4A7C-906A-506D30AC59FF"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IMMDeviceCollection {
-            int GetCount(out uint pcDevices);
-            int Item(uint nDevice, out IMMDevice ppDevice);
+            int GetCount(out uint c);
+            int Item(uint n, out IMMDevice pp);
         }
 
-        [Guid("D66606E7-27D8-4E50-85E2-6F28DB96C3B1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IMMDevice {
-            int Activate(ref Guid iid, int dwClsContext, IntPtr pActivationParams, out IntPtr ppInterface);
-            int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
-            int GetId(out IntPtr ppstrId);
-            int GetState(out uint pdwState);
+            int Activate(ref Guid iid, int cls, IntPtr p, out IntPtr ppv);
+            int OpenPropertyStore(int stgm, out IntPtr prop);
+            int GetId(out IntPtr id);
+            int GetState(out uint state);
         }
 
         [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
@@ -180,11 +223,8 @@ def diag_audio(session):
                 try {
                     var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
                     IMMDeviceCollection collection;
-                    int hr = enumerator.EnumAudioEndpoints(0, 0xF, out collection); // eRender=0, ALL_MASK=0xF
-                    if (hr != 0) {
-                        Console.WriteLine("EnumAudioEndpoints failed: 0x" + hr.ToString("X"));
-                        return;
-                    }
+                    int hr = enumerator.EnumAudioEndpoints(0, 0xF, out collection);
+                    if (hr != 0) { Console.WriteLine("EnumAudioEndpoints failed: 0x" + hr.ToString("X")); return; }
                     
                     uint count;
                     collection.GetCount(out count);
@@ -200,7 +240,6 @@ def diag_audio(session):
                         uint state;
                         device.GetState(out state);
                         
-                        // Human-friendly state mapping
                         string stateStr = "Unknown";
                         if (state == 1) stateStr = "Active (Connected)";
                         else if (state == 2) stateStr = "Disabled";
@@ -211,7 +250,7 @@ def diag_audio(session):
                     }
                     
                     IMMDevice defaultDevice;
-                    hr = enumerator.GetDefaultAudioEndpoint(0, 0, out defaultDevice); // eRender=0, eConsole=0
+                    hr = enumerator.GetDefaultAudioEndpoint(0, 0, out defaultDevice);
                     if (hr != 0) {
                         Console.WriteLine("Default Device: None/Failed (0x" + hr.ToString("X") + ")");
                     } else {
@@ -220,33 +259,25 @@ def diag_audio(session):
                         Console.WriteLine("Default Render Device: " + Marshal.PtrToStringUni(idPtr));
                         Marshal.FreeCoTaskMem(idPtr);
                     }
-                } catch (Exception ex) {
-                    Console.WriteLine("WASAPI Diagnostics Error: " + ex.Message);
-                }
+                } catch (Exception ex) { Console.WriteLine("WASAPI Diagnostics Error: " + ex.Message); }
             }
         }
     }
     "@
     Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
     [WASAPIDiag.AudioCheck]::Run()
-    """
+    """).strip()
     
-    # Write temporary WASAPI C# script block using base64 to ensure seamless quotes transmission
-    b64_script = base64.b64encode(wasapi_csharp.encode('utf-8')).decode('utf-8')
-    exec_cmd = f"""
-    $b64 = '{b64_script}'
-    $bytes = [System.Convert]::FromBase64String($b64)
-    $text = [System.Text.Encoding]::UTF8.GetString($bytes)
-    Invoke-Expression $text
-    """
+    remote_script = "C:\\temp\\wasapi_diag.ps1"
+    write_remote_file(session, remote_script, wasapi_csharp)
     
-    stdout, stderr, _ = run_ps(session, exec_cmd)
+    stdout, stderr, _ = run_ps(session, f"& '{remote_script}'")
     if stdout.strip():
         print(stdout.strip())
     else:
         print(f"{SYM_WARNING} Failed to enumerate WASAPI endpoints.")
         if stderr.strip():
-            print(f"Details: {stderr}")
+            print(f"Details: {stderr.strip()}")
 
 # Diagnose Display system
 def diag_display(session):
@@ -405,7 +436,7 @@ def main():
     conn_group = parser.add_argument_group("Connection settings")
     conn_group.add_argument("--host", required=True, help="IP address of the remote cloud gaming VM")
     conn_group.add_argument("--username", default="josh_temple032", help="Active VM administrator username")
-    conn_group.add_argument("--password", required=True, help="Administrator WinRM password")
+    conn_group.add_argument("--password", required=False, help="Administrator WinRM password")
     
     # Subcommands parser
     subparsers = parser.add_subparsers(dest="command", required=True, help="Diagnostic subcommand to execute")
@@ -434,13 +465,34 @@ def main():
     run_parser = subparsers.add_parser("run-cmd", help="Run an arbitrary PowerShell command in remote Session 0 context")
     run_parser.add_argument("cmd", help="The powershell command string to run")
     
+    # 'write-file' subcommand
+    write_parser = subparsers.add_parser("write-file", help="Write a local file to a remote path on the VM")
+    write_parser.add_argument("local_path", help="Path to the local file to read")
+    write_parser.add_argument("remote_path", help="Destination path on the remote VM")
+    
     args = parser.parse_args()
+    
+    # Resolve password safely
+    import os
+    password = args.password
+    if not password:
+        for p_file in [".password", "../.password", "scripts/.password"]:
+            if os.path.exists(p_file):
+                try:
+                    with open(p_file, "r") as f:
+                        password = f.read().strip()
+                        break
+                except Exception:
+                    pass
+    if not password:
+        print(f"{SYM_ERROR} Administrator WinRM password is required. Specify it via --password or place it in a '.password' file.")
+        sys.exit(1)
     
     # Attempt WinRM connection setup
     try:
         session = winrm.Session(
             f'https://{args.host}:5986/wsman',
-            auth=(args.username, args.password),
+            auth=(args.username, password),
             server_cert_validation='ignore'
         )
     except Exception as e:
@@ -476,6 +528,18 @@ def main():
             print(f"\n{C_GREEN}STDOUT:{C_RESET}\n{stdout.strip()}")
         if stderr.strip():
             print(f"\n{C_RED}STDERR:{C_RESET}\n{stderr.strip()}")
+            
+    elif args.command == "write-file":
+        print_header("Writing Local File to Remote VM")
+        print(f"{SYM_INFO} Source: {args.local_path}")
+        print(f"{SYM_INFO} Destination: {args.remote_path}")
+        try:
+            with open(args.local_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            write_remote_file(session, args.remote_path, content)
+            print(f"{SYM_SUCCESS} File written successfully.")
+        except Exception as e:
+            print(f"{SYM_ERROR} Failed to write file: {e}")
             
     elif args.command == "all":
         print(f"{C_CYAN}==================================================={C_RESET}")

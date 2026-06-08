@@ -14,6 +14,11 @@ Write-Host "========================================="
 # 1. Ensure Cloud SDK binaries are in PATH
 $env:Path += ";C:\Program Files (x86)\Google\Cloud SDK\google-cloud-sdk\bin;C:\Program Files\Google\Cloud SDK\google-cloud-sdk\bin"
 
+# 1.1. Bypass bucket compatibility check to allow fast parallel composite uploads without requiring bucket GET permissions
+Write-Host "Configuring gcloud storage to bypass bucket metadata checks for parallel composite uploads..."
+gcloud config set storage/parallel_composite_upload_compatibility_check False
+gcloud config set storage/parallel_composite_upload_enabled True
+
 # 2. Retrieve GCS Bucket Name from GCP Metadata API
 $metadataUrl = "http://metadata.google.internal/computeMetadata/v1/instance/attributes/bucket-name"
 $headers = @{"Metadata-Flavor" = "Google"}
@@ -34,7 +39,7 @@ Write-Host "Waiting 5 seconds for filesystem locks to clear..."
 Start-Sleep -Seconds 5
 
 # 4. Dismount the VHDX
-$vhdxPath = "D:\steam-library.vhdx"
+$vhdxPath = "D:\nimbus\steam-library.vhdx"
 if (Test-Path $vhdxPath) {
     Write-Host "Dismounting VHDX disk image..."
     Dismount-DiskImage -ImagePath $vhdxPath

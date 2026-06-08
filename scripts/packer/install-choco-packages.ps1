@@ -12,9 +12,8 @@ $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";"
 Write-Host "Verifying Chocolatey installation..."
 choco --version
 
-Write-Host "Installing Steam, Sunshine, and Ludusavi via Chocolatey..."
+Write-Host "Installing Steam and Ludusavi via Chocolatey..."
 choco install steam -y --no-progress
-choco install sunshine -y --no-progress
 choco install ludusavi -y --no-progress
 
 Write-Host "Chocolatey packages installed successfully."

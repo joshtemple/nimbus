@@ -24,6 +24,50 @@ print_error() {
     echo -e "\033[1;31m[Nimbus]\033[0m $1"
 }
 
+wait_for_sunshine() {
+    local ip="$1"
+    local port=47989
+    local max_wait=300 # 5 minutes
+    local elapsed=0
+    local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+    local spin_idx=1
+    
+    print_status "Checking if Sunshine streaming service is active on $ip:$port..."
+    print_status "This rig hydrates on boot: running RAID config, downloading Steam VHDX,"
+    print_status "restoring saves via Ludusavi, configuring displays, and starting services."
+    print_status "Press [Space] or 's' to bypass wait and launch Moonlight immediately."
+    echo ""
+    
+    while [ $elapsed -lt $max_wait ]; do
+        # Check port quickly (timeout 1s)
+        if nc -z -w 1 "$ip" "$port" >/dev/null 2>&1; then
+            echo -ne "\r\033[K"
+            print_success "Sunshine is active and listening! Ready to stream."
+            return 0
+        fi
+        
+        # Display progress status
+        local spin_char="${spinner[spin_idx]}"
+        echo -ne "\r\033[K\033[1;36m[$spin_char]\033[0m Waiting for streaming rig to hydrate... (${elapsed}s elapsed)"
+        
+        # Wait 0.5s for keypress or timeout
+        if read -t 0.5 -k 1 key; then
+            if [[ "$key" == " " || "$key" == "s" || "$key" == "S" || "$key" == $'\n' ]]; then
+                echo -ne "\r\033[K"
+                print_warning "Wait bypassed by user."
+                return 0
+            fi
+        fi
+        
+        spin_idx=$(( (spin_idx % 10) + 1 ))
+        elapsed=$((elapsed + 1))
+    done
+    
+    echo -ne "\r\033[K"
+    print_warning "Timed out waiting for Sunshine to start (300s). Proceeding anyway..."
+    return 1
+}
+
 usage() {
     echo "Usage: $0 {start|stop|status|tunnel|debug}"
     echo "  start   - Boots up the Spot instance and retrieves the Moonlight streaming IP."
@@ -62,6 +106,9 @@ case "$1" in
             echo "     $0 tunnel"
             echo "--------------------------------------------------------"
             
+            # Wait for Sunshine hydration to complete before offering to launch Moonlight
+            wait_for_sunshine "$PUBLIC_IP"
+            
             # Interactive launcher
             echo -n "Do you want to launch the Moonlight stream automatically? [y/n] "
             read -k 1 choice
@@ -97,7 +144,7 @@ case "$1" in
 
     tunnel)
         print_status "Establishing secure IAP tunnel to Sunshine configuration interface..."
-        print_status "Once running, open your browser to: https://localhost:47990"
+        print_status "Once running, open your browser to: https://127.0.0.1:47990"
         print_status "Press Ctrl+C to terminate the tunnel when finished."
         gcloud compute start-iap-tunnel "$VM_NAME" 47990 \
             --local-host-port=localhost:47990 \

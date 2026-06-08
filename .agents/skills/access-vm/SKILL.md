@@ -1,5 +1,5 @@
 ---
-name: VM_ACCESS_SKILL
+name: access-vm
 description: Programmatically connect to, execute scripts on, and interact with the GCE Windows Server cloud gaming VM, handling UAC loopback blocks and virtual disk mounting in the active user session context.
 ---
 

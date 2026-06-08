@@ -9,6 +9,11 @@ Write-Host "========================================="
 # 1. Ensure Cloud SDK binaries are in PATH
 $env:Path += ";C:\Program Files (x86)\Google\Cloud SDK\google-cloud-sdk\bin;C:\Program Files\Google\Cloud SDK\google-cloud-sdk\bin"
 
+# 1.1. Bypass bucket compatibility check to allow fast parallel composite uploads without requiring bucket GET permissions
+Write-Host "Configuring gcloud storage to bypass bucket metadata checks for parallel composite uploads..."
+gcloud config set storage/parallel_composite_upload_compatibility_check False
+gcloud config set storage/parallel_composite_upload_enabled True
+
 # 2. Retrieve GCS Bucket Name and Helper Script from GCP Metadata API
 $metadataUrl = "http://metadata.google.internal/computeMetadata/v1/instance/attributes/bucket-name"
 $headers = @{"Metadata-Flavor" = "Google"}
@@ -59,12 +64,19 @@ if (Test-Path "D:") {
 }
 
 # 4. Download and Mount the Game VHDX
-$vhdxPath = "D:\steam-library.vhdx"
+$vhdxPath = "D:\nimbus\steam-library.vhdx"
+$targetDir = Split-Path -Path $vhdxPath -Parent
+if (!(Test-Path $targetDir)) {
+    New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+}
 $gcsVhdxPath = "gs://$BucketName/steam-library.vhdx"
 
 Write-Host "Checking if steam-library.vhdx exists in GCS bucket..."
+$oldEAP = $ErrorActionPreference
+$ErrorActionPreference = 'SilentlyContinue'
 $null = gcloud storage objects describe $gcsVhdxPath 2>$null
 $vhdxExists = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $oldEAP
 
 if ($vhdxExists) {
     Write-Host "Downloading steam-library.vhdx from GCS (gs://$BucketName/steam-library.vhdx)..."
@@ -85,6 +97,10 @@ detach vdisk
     Write-Host "Fresh expandable VHDX bootstrapped successfully at $vhdxPath."
 }
 
+# Grant josh_temple032 full permissions to the backing VHDX file and parent directory to satisfy UAC write isolation
+icacls.exe "$targetDir" /grant "josh_temple032:(OI)(CI)F" /T /Q
+icacls.exe "$vhdxPath" /grant "josh_temple032:(F)" /Q
+
 Write-Host "Mounting VHDX under interactive user context to bypass UAC loopback driver write isolation..."
 $mountScriptPath = "C:\\temp\\mount-vhdx.ps1"
 if (!(Test-Path "C:\\temp")) { New-Item -ItemType Directory -Path "C:\\temp" -Force | Out-Null }
@@ -102,7 +118,12 @@ $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-Executio
 $principal = New-ScheduledTaskPrincipal -UserId "josh_temple032" -LogonType Interactive -RunLevel Highest
 Register-ScheduledTask -TaskName "UserVHDXMount" -Action $action -Principal $principal -Force | Out-Null
 Start-ScheduledTask -TaskName "UserVHDXMount"
-Start-Sleep -Seconds 5
+# Wait for the task to finish running to prevent premature deletion of the script file
+$timeout = 30
+while (((Get-ScheduledTask -TaskName "UserVHDXMount").State -eq "Running") -and ($timeout -gt 0)) {
+    Start-Sleep -Seconds 1
+    $timeout--
+}
 Unregister-ScheduledTask -TaskName "UserVHDXMount" -Confirm:$false | Out-Null
 Remove-Item -Path $mountScriptPath -Force -ErrorAction SilentlyContinue
 
@@ -186,8 +207,11 @@ $localSavesZip = "C:\temp\saves.zip"
 $localSavesDir = "C:\temp\saves"
 
 Write-Host "Checking if saves.zip exists in GCS..."
+$oldEAP = $ErrorActionPreference
+$ErrorActionPreference = 'SilentlyContinue'
 $null = gcloud storage objects describe $gcsSavesPath 2>$null
 $savesExist = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $oldEAP
 
 if ($savesExist) {
     Write-Host "Downloading saves.zip from GCS..."
@@ -207,27 +231,6 @@ if ($savesExist) {
     Write-Host "No saves.zip found in GCS. Skipping save restoration (first-time session)."
 }
 
-# 5.1. Install and Enable OpenSSH Server for secure gcloud compute ssh access
-Write-Host "Checking OpenSSH Server status..."
-if (!(Get-Service -Name sshd -ErrorAction SilentlyContinue)) {
-    Write-Host "Installing OpenSSH Server capability..."
-    Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction SilentlyContinue
-}
-
-if (Get-Service -Name sshd -ErrorAction SilentlyContinue) {
-    Write-Host "Starting OpenSSH Server (sshd)..."
-    Set-Service -Name sshd -StartupType Automatic
-    Start-Service sshd -ErrorAction SilentlyContinue
-    
-    # Ensure port 22 is open in Windows Defender Firewall
-    if (!(Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH SSH Server (gcloud)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 22 -Enabled True
-        Write-Host "Created guest firewall rule for SSH (port 22)."
-    }
-} else {
-    Write-Warning "OpenSSH Server could not be installed or started!"
-}
-
 # 6. Configure and Ensure Streaming Services are Active
 Write-Host "Configuring Sunshine secure remote access..."
 $sunshineConfigDir = "C:\Program Files\Sunshine\config"
@@ -237,20 +240,20 @@ if (!(Test-Path $sunshineConfigDir)) {
     New-Item -ItemType Directory -Path $sunshineConfigDir -Force
 }
 
-$allowedLine = "origin_web_ui_allowed = lan"
+$allowedLine = "origin_web_ui_allowed = wan"
 if (Test-Path $sunshineConfigFile) {
     $content = Get-Content $sunshineConfigFile
     if ($content -notcontains $allowedLine) {
         $content = $content | Where-Object { $_ -notmatch "^origin_web_ui_allowed\s*=" }
         $content += $allowedLine
         Set-Content -Path $sunshineConfigFile -Value $content -Force
-        Write-Host "Updated sunshine.conf to allow LAN/Local Web UI access."
+        Write-Host "Updated sunshine.conf to allow GCP IAP / Sunshine Web UI access."
     } else {
-        Write-Host "sunshine.conf already configured for LAN/Local Web UI access."
+        Write-Host "sunshine.conf already configured for GCP IAP / Sunshine Web UI access."
     }
 } else {
     Set-Content -Path $sunshineConfigFile -Value $allowedLine -Force
-    Write-Host "Created sunshine.conf with LAN/Local Web UI access enabled."
+    Write-Host "Created sunshine.conf with GCP IAP / Sunshine Web UI access enabled."
 }
 
 # 7. Configure Windows Defender Firewall rules for Sunshine/Moonlight
@@ -274,9 +277,112 @@ foreach ($port in $udpPorts) {
     }
 }
 
-Write-Host "Restarting Sunshine service to apply configuration..."
-Stop-Service -Name "sunshine" -ErrorAction SilentlyContinue
-Start-Service -Name "sunshine" -ErrorAction SilentlyContinue
+Write-Host "Configuring and starting Windows Audio services..."
+Set-Service -Name AudioEndpointBuilder -StartupType Automatic
+Start-Service -Name AudioEndpointBuilder -ErrorAction SilentlyContinue
+Set-Service -Name Audiosrv -StartupType Automatic
+Start-Service -Name Audiosrv -ErrorAction SilentlyContinue
+
+# Ensure official Steam Streaming audio drivers are staged and active
+Write-Host "Checking for virtual audio drivers..."
+$speakersInf = "C:\Program Files (x86)\Common Files\Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf"
+$microphoneInf = "C:\Program Files (x86)\Common Files\Steam\drivers\Windows10\x64\SteamStreamingMicrophone.inf"
+
+if (Test-Path $speakersInf) {
+    if (!(Get-PnpDevice -Class Media -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like "*Steam Streaming Speakers*" })) {
+        Write-Host "Steam Streaming Speakers virtual audio driver is missing. Installing..."
+        pnputil.exe /add-driver $speakersInf /install | Out-Host
+    } else {
+        Write-Host "Steam Streaming Speakers virtual audio driver is already active."
+    }
+} else {
+    Write-Warning "Steam Streaming Speakers driver inf not found at $speakersInf"
+}
+
+if (Test-Path $microphoneInf) {
+    if (!(Get-PnpDevice -Class Media -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like "*Steam Streaming Microphone*" })) {
+        Write-Host "Steam Streaming Microphone virtual audio driver is missing. Installing..."
+        pnputil.exe /add-driver $microphoneInf /install | Out-Host
+    } else {
+        Write-Host "Steam Streaming Microphone virtual audio driver is already active."
+    }
+} else {
+    Write-Warning "Steam Streaming Microphone driver inf not found at $microphoneInf"
+}
+
+
+# Ensure SunshineService is disabled so it doesn't run as SYSTEM on boot
+Write-Host "Ensuring SunshineService system service is disabled..."
+Stop-Service -Name "SunshineService" -Force -ErrorAction SilentlyContinue
+Set-Service -Name "SunshineService" -StartupType Disabled -ErrorAction SilentlyContinue
+
+# Write a session configuration script to set default audio device and promote virtual display to primary in interactive Session 1
+$sessionScriptPath = "C:\temp\configure_session.ps1"
+if (!(Test-Path "C:\temp")) { New-Item -ItemType Directory -Path "C:\temp" -Force | Out-Null }
+
+$sessionScriptContent = @"
+nircmd.exe setdefaultsounddevice Speakers
+`$mmtPath = "C:\nimbus\tools\multimonitor\MultiMonitorTool.exe"
+if (!(Test-Path `$mmtPath)) {
+    `$mmtPath = "C:\temp\multimonitor\MultiMonitorTool.exe"
+}
+if (!(Test-Path `$mmtPath)) {
+    # Self-healing fallback: Download on the fly if not baked into base image yet
+    New-Item -ItemType Directory -Path C:\temp\multimonitor -Force | Out-Null
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+    Invoke-WebRequest -Uri "https://www.nirsoft.net/utils/multimonitortool-x64.zip" -OutFile "C:\temp\multimonitor\multimonitor.zip" -UseBasicParsing
+    Expand-Archive -Path "C:\temp\multimonitor\multimonitor.zip" -DestinationPath C:\temp\multimonitor -Force
+    Remove-Item -Path "C:\temp\multimonitor\multimonitor.zip" -Force
+}
+if (Test-Path `$mmtPath) {
+    `$csvPath = "C:\temp\monitors.txt"
+    & `$mmtPath /scomma `$csvPath
+    if (Test-Path `$csvPath) {
+        `$monitors = Import-Csv -Path `$csvPath
+        `$vddMonitor = `$monitors | Where-Object { `$_.Adapter -like "*Virtual Display*" -or `$_.`"Monitor Name`" -like "*VDD*" -or `$_.`"Short Monitor ID`" -eq "MTT1337" } | Select-Object -First 1
+        if (`$vddMonitor) {
+            `$vddName = `$vddMonitor.Name
+            & `$mmtPath /SetPrimary `$vddName
+        }
+        Remove-Item -Path `$csvPath -Force -ErrorAction SilentlyContinue
+    }
+}
+"@
+
+Set-Content -Path $sessionScriptPath -Value $sessionScriptContent -Force
+
+Write-Host "Registering task to configure audio and display defaults in user session..."
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-ExecutionPolicy Bypass -File $sessionScriptPath"
+$principal = New-ScheduledTaskPrincipal -UserId "josh_temple032" -LogonType Interactive -RunLevel Highest
+Register-ScheduledTask -TaskName "SetSessionDefaults" -Action $action -Principal $principal -Force | Out-Null
+
+Start-ScheduledTask -TaskName "SetSessionDefaults"
+# Wait for the task to finish running to prevent premature deletion of the script file
+$timeout = 30
+while (((Get-ScheduledTask -TaskName "SetSessionDefaults").State -eq "Running") -and ($timeout -gt 0)) {
+    Start-Sleep -Seconds 1
+    $timeout--
+}
+Unregister-ScheduledTask -TaskName "SetSessionDefaults" -Confirm:$false | Out-Null
+Remove-Item -Path $sessionScriptPath -Force -ErrorAction SilentlyContinue
+
+# Clean up any existing sunshine process
+Stop-Process -Name "sunshine" -Force -ErrorAction SilentlyContinue
+
+# Register Sunshine as an interactive task running hidden in user Session 1
+Write-Host "Registering Sunshine as an interactive scheduled task under josh_temple032..."
+$nircmdPath = "C:\nimbus\tools\nircmd\nircmd.exe"
+if (Test-Path $nircmdPath) {
+    $sunshineAction = New-ScheduledTaskAction -Execute $nircmdPath -Argument 'exec hide "C:\Program Files\Sunshine\sunshine.exe"' -WorkingDirectory "C:\Program Files\Sunshine"
+} else {
+    # Fallback to standard execution if nircmd is not present
+    $sunshineAction = New-ScheduledTaskAction -Execute "C:\Program Files\Sunshine\sunshine.exe" -WorkingDirectory "C:\Program Files\Sunshine"
+}
+$sunshinePrincipal = New-ScheduledTaskPrincipal -UserId "josh_temple032" -LogonType Interactive -RunLevel Highest
+Register-ScheduledTask -TaskName "SunshineInteractive" -Action $sunshineAction -Principal $sunshinePrincipal -Force | Out-Null
+
+# Launch the interactive Sunshine task
+Start-ScheduledTask -TaskName "SunshineInteractive"
 
 Write-Host "========================================="
 Write-Host "Nimbus Startup Script Completed Successfully"

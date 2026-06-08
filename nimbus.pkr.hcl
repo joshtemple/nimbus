@@ -51,7 +51,9 @@ build {
 
   provisioner "powershell" {
     scripts = [
-      "./scripts/packer/install-choco-packages.ps1"
+      "./scripts/packer/install-choco-packages.ps1",
+      "./scripts/packer/install-sunshine.ps1",
+      "./scripts/packer/install-tools-audio.ps1"
     ]
   }
 

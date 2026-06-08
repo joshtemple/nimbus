@@ -1,5 +1,5 @@
 ---
-name: VM_DEBUGGING_SKILL
+name: debug-vm
 description: Localized knowledge document and diagnostic playbook for troubleshooting GCE Windows Server cloud gaming VMs, including audio endpoints, virtual display configurations, and Sunshine streaming status.
 ---
 
