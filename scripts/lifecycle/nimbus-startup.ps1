@@ -383,17 +383,9 @@ Set-Content -Path $sessionScriptPath -Value $sessionScriptContent -Force
 Write-Host "Registering task to configure audio and display defaults in user session..."
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-ExecutionPolicy Bypass -File $sessionScriptPath"
 $principal = New-ScheduledTaskPrincipal -UserId "josh_temple032" -LogonType Interactive -RunLevel Highest
-Register-ScheduledTask -TaskName "SetSessionDefaults" -Action $action -Principal $principal -Force | Out-Null
-
+$logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User "josh_temple032"
+Register-ScheduledTask -TaskName "SetSessionDefaults" -Action $action -Principal $principal -Trigger $logonTrigger -Force | Out-Null
 Start-ScheduledTask -TaskName "SetSessionDefaults"
-# Wait for the task to finish running to prevent premature deletion of the script file
-$timeout = 30
-while (((Get-ScheduledTask -TaskName "SetSessionDefaults").State -eq "Running") -and ($timeout -gt 0)) {
-    Start-Sleep -Seconds 1
-    $timeout--
-}
-Unregister-ScheduledTask -TaskName "SetSessionDefaults" -Confirm:$false | Out-Null
-Remove-Item -Path $sessionScriptPath -Force -ErrorAction SilentlyContinue
 
 # Clean up any existing sunshine process
 Stop-Process -Name "sunshine" -Force -ErrorAction SilentlyContinue
@@ -408,7 +400,7 @@ if (Test-Path $nircmdPath) {
     $sunshineAction = New-ScheduledTaskAction -Execute "C:\Program Files\Sunshine\sunshine.exe" -WorkingDirectory "C:\Program Files\Sunshine"
 }
 $sunshinePrincipal = New-ScheduledTaskPrincipal -UserId "josh_temple032" -LogonType Interactive -RunLevel Highest
-Register-ScheduledTask -TaskName "SunshineInteractive" -Action $sunshineAction -Principal $sunshinePrincipal -Force | Out-Null
+Register-ScheduledTask -TaskName "SunshineInteractive" -Action $sunshineAction -Principal $sunshinePrincipal -Trigger $logonTrigger -Force | Out-Null
 
 # Launch the interactive Sunshine task
 Start-ScheduledTask -TaskName "SunshineInteractive"
