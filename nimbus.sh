@@ -3,9 +3,22 @@
 # Project Nimbus Local VM Control Shell Utility
 # Facilitates starting, stopping, and tunneling to your stateless gaming workstation.
 
-ZONE="us-east4-a"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 VM_NAME="nimbus-spot-rig"
 PROJECT="nimbus-rig"
+DEFAULT_ZONE="us-east4-a"
+
+# Prioritized list of zones to hunt for capacity
+CANDIDATE_ZONES=(
+    "us-east4-a"
+    "us-east4-c"
+    "us-east1-c"
+    "us-central1-f"
+    "us-west1-a"
+    "us-east1-b"
+    "us-central1-a"
+    "us-west1-b"
+)
 
 # Print colored messages
 print_status() {
@@ -23,6 +36,15 @@ print_warning() {
 print_error() {
     echo -e "\033[1;31m[Nimbus]\033[0m $1"
 }
+
+# Dynamic zone detection: query GCP for the instance zone if it exists, fallback to DEFAULT_ZONE
+DETECTED_ZONE=$(gcloud compute instances list --filter="name=$VM_NAME" --format="value(zone)" --project="$PROJECT" 2>/dev/null | head -n 1)
+
+if [[ -n "$DETECTED_ZONE" ]]; then
+    ZONE="${DETECTED_ZONE##*/}"
+else
+    ZONE="$DEFAULT_ZONE"
+fi
 
 wait_for_sunshine() {
     local ip="$1"
@@ -84,41 +106,122 @@ fi
 
 case "$1" in
     start)
-        print_status "Starting ephemeral Spot VM: $VM_NAME in zone $ZONE..."
-        gcloud compute instances start "$VM_NAME" --zone="$ZONE" --project="$PROJECT"
-        
-        if [[ $? -eq 0 ]]; then
-            print_success "VM started successfully."
-            print_status "Retrieving ephemeral public IP address..."
+        # Prioritize primary zone or candidate zones
+        # If the VM does not exist, run the hunter-provisioner to find capacity and create it
+        if [[ -z "$DETECTED_ZONE" ]]; then
+            print_status "VM '$VM_NAME' does not exist in any zone. Initiating Hunter-Provisioner..."
+            success=false
+            for candidate_zone in "${CANDIDATE_ZONES[@]}"; do
+                cand_region="${candidate_zone%-*}"
+                if [[ "$cand_region" != "us-east4" ]]; then
+                    print_warning "Warning: Zone $candidate_zone is in region $cand_region (GCS bucket is in us-east4)."
+                    print_warning "Running the VM here will incur cross-region GCS egress charges on boot."
+                fi
+                
+                print_status "Attempting to provision VM in zone $candidate_zone..."
+                (cd "${SCRIPT_DIR}/terraform" && terraform apply -var="zone=$candidate_zone" -var="region=$cand_region" -auto-approve)
+                
+                if [[ $? -eq 0 ]]; then
+                    print_success "VM successfully provisioned and started in zone $candidate_zone."
+                    ZONE="$candidate_zone"
+                    success=true
+                    break
+                else
+                    print_warning "Failed to provision VM in zone $candidate_zone. Checking next zone..."
+                fi
+            done
             
-            # Retrieve NAT IP
-            PUBLIC_IP=$(gcloud compute instances describe "$VM_NAME" \
-                --zone="$ZONE" \
-                --project="$PROJECT" \
-                --format="get(networkInterfaces[0].accessConfigs[0].natIP)")
-            
-            print_success "Public IP: $PUBLIC_IP"
-            echo "--------------------------------------------------------"
-            echo "Moonlight Config Instructions:"
-            echo "  1. Open Moonlight on your Mac."
-            echo "  2. Add host with IP: $PUBLIC_IP"
-            echo "  3. Start a secure SSH tunnel in another terminal if pairing is needed:"
-            echo "     $0 tunnel"
-            echo "--------------------------------------------------------"
-            
-            # Wait for Sunshine hydration to complete before offering to launch Moonlight
-            wait_for_sunshine "$PUBLIC_IP"
-            
-            # Interactive launcher
-            echo -n "Do you want to launch the Moonlight stream automatically? [y/n] "
-            read -k 1 choice
-            echo ""
-            if [[ "$choice" =~ ^[Yy]$ ]]; then
-                print_status "Launching Moonlight and connecting to '$PUBLIC_IP'..."
-                open -a Moonlight --args stream "$PUBLIC_IP" "Desktop"
+            if [[ "$success" = "false" ]]; then
+                print_error "Failed to provision VM in any candidate zone. Ensure quotas are active and Spot capacity is available."
+                exit 1
             fi
         else
-            print_error "Failed to start VM. Ensure quotas are active and Spot capacity is available."
+            # Try to start it in its current zone
+            print_status "Starting ephemeral Spot VM: $VM_NAME in zone $ZONE..."
+            temp_err=$(mktemp)
+            gcloud compute instances start "$VM_NAME" --zone="$ZONE" --project="$PROJECT" 2>"$temp_err"
+            start_status=$?
+            
+            # Print stderr
+            cat "$temp_err" >&2
+            
+            if [[ $start_status -eq 0 ]]; then
+                print_success "VM started successfully."
+                rm -f "$temp_err"
+            else
+                err_msg=$(cat "$temp_err")
+                rm -f "$temp_err"
+                
+                if echo "$err_msg" | grep -qE "does not have enough resources|STOCKOUT|ZONE_RESOURCE_POOL_EXHAUSTED|Quota"; then
+                    print_warning "Zone $ZONE is experiencing a Spot stockout."
+                    print_status "Initiating Multi-Zone Capacity Hunter..."
+                    
+                    hunt_zones=()
+                    for z in "${CANDIDATE_ZONES[@]}"; do
+                        if [[ "$z" != "$ZONE" ]]; then
+                            hunt_zones+=("$z")
+                        fi
+                    done
+                    
+                    success=false
+                    for candidate_zone in "${hunt_zones[@]}"; do
+                        cand_region="${candidate_zone%-*}"
+                        if [[ "$cand_region" != "us-east4" ]]; then
+                            print_warning "Warning: Zone $candidate_zone is in region $cand_region (GCS bucket is in us-east4)."
+                            print_warning "Running the VM here will incur cross-region GCS egress charges on boot."
+                        fi
+                        
+                        print_status "Migrating VM: Re-provisioning in zone $candidate_zone..."
+                        (cd "${SCRIPT_DIR}/terraform" && terraform apply -var="zone=$candidate_zone" -var="region=$cand_region" -auto-approve)
+                        
+                        if [[ $? -eq 0 ]]; then
+                            print_success "VM successfully migrated and started in zone $candidate_zone."
+                            ZONE="$candidate_zone"
+                            success=true
+                            break
+                        else
+                            print_warning "Failed to provision VM in zone $candidate_zone. Checking next zone..."
+                        fi
+                    done
+                    
+                    if [[ "$success" = "false" ]]; then
+                        print_error "Failed to start or migrate VM in any candidate zone."
+                        exit 1
+                    fi
+                else
+                    print_error "Failed to start VM due to an unexpected error (non-stockout)."
+                    exit 1
+                fi
+            fi
+        fi
+
+        print_status "Retrieving ephemeral public IP address..."
+        
+        # Retrieve NAT IP
+        PUBLIC_IP=$(gcloud compute instances describe "$VM_NAME" \
+            --zone="$ZONE" \
+            --project="$PROJECT" \
+            --format="get(networkInterfaces[0].accessConfigs[0].natIP)")
+        
+        print_success "Public IP: $PUBLIC_IP"
+        echo "--------------------------------------------------------"
+        echo "Moonlight Config Instructions:"
+        echo "  1. Open Moonlight on your Mac."
+        echo "  2. Add host with IP: $PUBLIC_IP"
+        echo "  3. Start a secure SSH tunnel in another terminal if pairing is needed:"
+        echo "     $0 tunnel"
+        echo "--------------------------------------------------------"
+        
+        # Wait for Sunshine hydration to complete before offering to launch Moonlight
+        wait_for_sunshine "$PUBLIC_IP"
+        
+        # Interactive launcher
+        echo -n "Do you want to launch the Moonlight stream automatically? [y/n] "
+        read -k 1 choice
+        echo ""
+        if [[ "$choice" =~ ^[Yy]$ ]]; then
+            print_status "Launching Moonlight and connecting to '$PUBLIC_IP'..."
+            open -a Moonlight --args stream "$PUBLIC_IP" "Desktop"
         fi
         ;;
 
