@@ -239,10 +239,54 @@ case "$1" in
 
     status)
         print_status "Retrieving instance details..."
-        gcloud compute instances describe "$VM_NAME" \
+        
+        # Retrieve VM state
+        read -r VM_STATUS PUBLIC_IP <<< $(gcloud compute instances describe "$VM_NAME" \
             --zone="$ZONE" \
             --project="$PROJECT" \
-            --format="table(name, status, zone, networkInterfaces[0].accessConfigs[0].natIP:label=PUBLIC_IP)"
+            --format="value(status, networkInterfaces[0].accessConfigs[0].natIP)" 2>/dev/null)
+
+        if [[ -z "$VM_STATUS" ]]; then
+            print_error "VM '$VM_NAME' not found or could not be described."
+            exit 1
+        fi
+
+        # Format power state with color
+        case "$VM_STATUS" in
+            RUNNING)
+                POWER_STATE_FORMATTED="\033[1;32mRUNNING\033[0m"
+                ;;
+            TERMINATED)
+                POWER_STATE_FORMATTED="\033[1;33mTERMINATED\033[0m"
+                ;;
+            *)
+                POWER_STATE_FORMATTED="\033[1;30m$VM_STATUS\033[0m"
+                ;;
+        esac
+
+        # Determine Stream Status
+        if [[ "$VM_STATUS" = "RUNNING" ]]; then
+            if [[ -n "$PUBLIC_IP" ]]; then
+                if nc -z -w 1 "$PUBLIC_IP" 47989 >/dev/null 2>&1; then
+                    STREAM_STATUS_FORMATTED="\033[1;32mREADY (Active)\033[0m"
+                else
+                    STREAM_STATUS_FORMATTED="\033[1;36mPENDING (Hydrating...)\033[0m"
+                fi
+            else
+                STREAM_STATUS_FORMATTED="\033[1;33mPENDING (No Public IP)\033[0m"
+            fi
+        else
+            STREAM_STATUS_FORMATTED="\033[1;30mOFFLINE\033[0m"
+        fi
+
+        echo -e "\033[1;34m[Nimbus]\033[0m VM Status Details:"
+        echo "--------------------------------------------------------"
+        echo -e "  VM Name:        $VM_NAME"
+        echo -e "  Zone:           $ZONE"
+        echo -e "  Power State:    $POWER_STATE_FORMATTED"
+        echo -e "  Public IP:      ${PUBLIC_IP:-N/A}"
+        echo -e "  Stream Status:  $STREAM_STATUS_FORMATTED"
+        echo "--------------------------------------------------------"
         ;;
 
     tunnel)
