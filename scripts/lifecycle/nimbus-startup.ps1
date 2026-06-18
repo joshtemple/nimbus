@@ -6,6 +6,10 @@ Write-Host "Nimbus Startup Script Initiated"
 Write-Host "Timestamp: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 Write-Host "========================================="
 
+# Enable UAC linked connections to allow standard users (Steam) to access elevated mounted volumes (E:\)
+Write-Host "Configuring UAC EnableLinkedConnections registry policy to resolve Steam Disk Write Errors..."
+New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name "EnableLinkedConnections" -Value 1 -PropertyType DWord -Force | Out-Null
+
 # 1. Ensure Cloud SDK binaries are in PATH
 $env:Path += ";C:\Program Files (x86)\Google\Cloud SDK\google-cloud-sdk\bin;C:\Program Files\Google\Cloud SDK\google-cloud-sdk\bin"
 
@@ -232,13 +236,38 @@ if ($savesExist) {
 }
 
 # 6. Configure and Ensure Streaming Services are Active
-Write-Host "Configuring Sunshine secure remote access..."
 $sunshineConfigDir = "C:\Program Files\Sunshine\config"
 $sunshineConfigFile = "$sunshineConfigDir\sunshine.conf"
 
 if (!(Test-Path $sunshineConfigDir)) {
-    New-Item -ItemType Directory -Path $sunshineConfigDir -Force
+    New-Item -ItemType Directory -Path $sunshineConfigDir -Force | Out-Null
 }
+
+Write-Host "Restoring Sunshine configuration from GCS if available..."
+$gcsSunshineConfigPath = "gs://$BucketName/sunshine-config.zip"
+$localSunshineZip = "C:\temp\sunshine-config.zip"
+
+$oldEAP = $ErrorActionPreference
+$ErrorActionPreference = 'SilentlyContinue'
+$null = gcloud storage objects describe $gcsSunshineConfigPath 2>$null
+$sunshineConfigExists = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $oldEAP
+
+if ($sunshineConfigExists) {
+    Write-Host "Downloading sunshine-config.zip from GCS..."
+    if (!(Test-Path "C:\temp")) { New-Item -ItemType Directory -Path "C:\temp" -Force | Out-Null }
+    gcloud storage cp $gcsSunshineConfigPath $localSunshineZip
+    
+    Write-Host "Extracting Sunshine configuration..."
+    Stop-Process -Name "sunshine" -Force -ErrorAction SilentlyContinue
+    Expand-Archive -Path $localSunshineZip -DestinationPath $sunshineConfigDir -Force
+    Remove-Item -Path $localSunshineZip -Force -ErrorAction SilentlyContinue
+    Write-Host "Sunshine configuration restored successfully."
+} else {
+    Write-Host "No sunshine-config.zip found in GCS. Proceeding with clean configuration."
+}
+
+Write-Host "Configuring Sunshine secure remote access..."
 
 $allowedLine = "origin_web_ui_allowed = wan"
 if (Test-Path $sunshineConfigFile) {

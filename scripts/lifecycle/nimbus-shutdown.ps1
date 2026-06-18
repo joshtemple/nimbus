@@ -25,7 +25,8 @@ Write-Host "Nimbus GCS Bucket Name: $BucketName"
 Write-Host "Forcefully terminating Steam and game processes to flush active file handles..."
 Stop-Process -Name "steam" -Force -ErrorAction SilentlyContinue
 Stop-Process -Name "ludusavi" -Force -ErrorAction SilentlyContinue
-Stop-Service -Name "sunshine" -Force -ErrorAction SilentlyContinue
+Stop-ScheduledTask -TaskName "SunshineInteractive" -ErrorAction SilentlyContinue
+Stop-Process -Name "sunshine" -Force -ErrorAction SilentlyContinue
 
 # Give processes 5 seconds to gracefully write pending configurations/locks to disk
 Start-Sleep -Seconds 5
@@ -53,6 +54,25 @@ if ($backupFiles.Count -gt 0) {
     Write-Host "Saves backup completed and uploaded successfully."
 } else {
     Write-Host "No local game saves were detected or backed up by Ludusavi. Skipping zip upload."
+}
+
+# 4.1. Backup Sunshine pairing certificates and configuration
+Write-Host "Backing up Sunshine configurations..."
+$sunshineConfigDir = "C:\Program Files\Sunshine\config"
+$localSunshineZip = "C:\temp\sunshine-config.zip"
+if (Test-Path $sunshineConfigDir) {
+    if (Test-Path $localSunshineZip) { Remove-Item -Force $localSunshineZip }
+    if (!(Test-Path "C:\temp")) { New-Item -ItemType Directory -Path "C:\temp" -Force | Out-Null }
+    
+    # Compress Sunshine config files (excluding logs)
+    Compress-Archive -Path "$sunshineConfigDir\apps.json", "$sunshineConfigDir\sunshine.conf", "$sunshineConfigDir\credentials" -DestinationPath $localSunshineZip -CompressionLevel Fastest -Force
+    
+    Write-Host "Uploading sunshine-config.zip to GCS (gs://$BucketName/sunshine-config.zip)..."
+    gcloud storage cp $localSunshineZip "gs://$BucketName/sunshine-config.zip"
+    Remove-Item -Path $localSunshineZip -Force -ErrorAction SilentlyContinue
+    Write-Host "Sunshine configuration backup completed successfully."
+} else {
+    Write-Warning "Sunshine configuration directory not found at $sunshineConfigDir. Skipping backup."
 }
 
 # 5. Dismount the Game VHDX to Maintain Disk Integrity
