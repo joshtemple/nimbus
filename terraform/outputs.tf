@@ -8,7 +8,9 @@ output "service_account_email" {
   description = "The email of the dedicated service account assigned to the instance."
 }
 
-output "gcloud_ssh_command" {
-  value       = "gcloud compute ssh ${google_compute_instance.gaming_vm.name} --zone=${google_compute_instance.gaming_vm.zone}"
-  description = "gcloud CLI command to connect to the instance via SSH/RDP tunnel for debugging."
+# This is a Windows image with no SSH server; the previous `gcloud compute ssh` output could never
+# have worked. Administrative access is IAP-only (see the allow-nimbus-iap-admin firewall rule).
+output "iap_rdp_command" {
+  value       = "gcloud compute start-iap-tunnel ${google_compute_instance.gaming_vm.name} 3389 --local-host-port=localhost:3389 --zone=${google_compute_instance.gaming_vm.zone} --project=${var.project}"
+  description = "Opens an IAP tunnel for RDP. Connect your RDP client to localhost:3389."
 }

@@ -30,7 +30,11 @@ Write-Host "Nimbus GCS Bucket Name: $BucketName"
 Write-Host "Terminating Steam to release file handles..."
 Stop-Process -Name "steam" -Force -ErrorAction SilentlyContinue
 Stop-Process -Name "ludusavi" -Force -ErrorAction SilentlyContinue
-Stop-Service -Name "sunshine" -Force -ErrorAction SilentlyContinue
+# Sunshine runs as the SunshineInteractive scheduled task, not a service -- nimbus-startup.ps1
+# explicitly disables SunshineService. Targeting a service here silently did nothing, so Sunshine
+# was never actually quiesced before the dismount below.
+Stop-ScheduledTask -TaskName "SunshineInteractive" -ErrorAction SilentlyContinue
+Stop-Process -Name "sunshine" -Force -ErrorAction SilentlyContinue
 
 Write-Host "Forcefully terminating any active game or library processes on drive E:\ to release active file locks..."
 Get-Process | Where-Object { $_.Path -like "E:\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -71,8 +75,8 @@ if ($null -eq $partition) {
 }
 
 # 7. Restart Sunshine
-Write-Host "Restarting Sunshine service..."
-Start-Service -Name "sunshine" -ErrorAction SilentlyContinue
+Write-Host "Restarting the interactive Sunshine task..."
+Start-ScheduledTask -TaskName "SunshineInteractive" -ErrorAction SilentlyContinue
 
 Write-Host "========================================="
 Write-Host "Game VHDX Persistent Save Utility Finished"

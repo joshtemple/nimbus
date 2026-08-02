@@ -27,69 +27,125 @@ When analyzing remote VM logs or testing commands, it is crucial to understand t
 
 ## 2. Using the Unified Diagnostics CLI
 
-To query system health, always leverage the local wrapper `./nimbus.sh debug` which dynamically pulls the active ephemeral VM public IP from `gcloud compute` and credentials from `.password`.
+To query system health, always leverage the local wrapper `./nimbus.sh debug`, which
+resolves the active ephemeral VM public IP from `gcloud compute`, loads the password from
+`.password`, and passes the zone/project through for serial-console access.
 
-### A. Subcommands Overview
+### A. Machine-readable output — read this first
+
+Every check emits a structured result and the **process exit code is meaningful**:
+
+* exit `0` — no check failed
+* exit `1` — at least one check has status `fail`
+
+Add `--json` to get `{"results": [{"check", "status", "detail", "data"}], "ok": bool}`
+instead of prose. Prefer this over parsing the human output:
+
+```bash
+./nimbus.sh debug all --json | jq -r '.results[] | select(.status=="fail") | .check'
+```
+
+Statuses are `ok`, `warn` (degraded but not broken — e.g. no paired Moonlight clients), and
+`fail`. Only `fail` affects the exit code.
+
+### B. Subcommands Overview
 
 | Command | Purpose | Output Details |
 | :--- | :--- | :--- |
-| `./nimbus.sh debug all` | Run full health check suite | Performs connectivity, audio, display, and Sunshine checks in sequence. |
-| `./nimbus.sh debug status` | Check general VM health | Verifies WinRM connection ping latency, GCE Agent status, and `GCEStartup` scheduler task history. |
-| `./nimbus.sh debug check-audio` | Inspect the audio subsystem | Returns active Windows audio services, PnP media devices, and executes a direct WASAPI COM query. |
-| `./nimbus.sh debug check-display` | Query active monitors & GPU | Displays active video adapters, plug-and-play displays, and parsed VDD XML config parameters. |
-| `./nimbus.sh debug check-sunshine`| Query Sunshine runtime state | Shows Sunshine processes, service state, `sunshine.conf` properties, and warns about binding errors. |
-| `./nimbus.sh debug logs <type>` | Retrieve remote log tails | Fetches specific log tails (`startup`, `shutdown`, `sunshine`, or `gce` events) up to an optional `--tail` length. |
-| `./nimbus.sh debug run-cmd "<cmd>"`| Arbitrary remote shell runner | Runs any raw PowerShell command in remote Session 0 and displays STDOUT/STDERR outputs. |
+| `./nimbus.sh debug all` | Run full health check suite | Connectivity, audio, display, and Sunshine checks in sequence. |
+| `./nimbus.sh debug status` | Check general VM health | WinRM latency, Google guest agent state, and `GCEStartup` task result. |
+| `./nimbus.sh debug check-audio` | Inspect the audio subsystem | Audio services, PnP media devices, and a direct WASAPI COM endpoint query. Asserts the Steam Streaming Speakers endpoint exists and is the default render device. |
+| `./nimbus.sh debug check-display` | Query active monitors & GPU | Video adapters, PnP displays, and parsed VDD XML config. Asserts an NVIDIA controller and at least one healthy display. |
+| `./nimbus.sh debug check-sunshine`| Query Sunshine runtime state | Process (and its **session id**), scheduled task state, `sunshine.conf`, paired client count, and log errors. |
+| `./nimbus.sh debug logs <type>` | Retrieve remote log tails | See the log table below. Accepts `--tail N` (default 50). |
+| `./nimbus.sh debug run-cmd "<cmd>"`| Arbitrary remote shell runner | Runs raw PowerShell in remote Session 0. Exits nonzero if the remote command does. |
+| `./nimbus.sh debug write-file <local> <remote>` | Push a file to the VM | Chunks the upload to stay under the WinRM command-length limit. **Fails loudly** if any chunk fails. |
 
 ---
 
-## 3. Playbook: Interpreting Diagnostics
+## 3. Playbook: Acting on Failed Checks
 
-### A. Diagnosing GCEStartup Task & Lifecycle Logs
-If the workstation did not hydrate or configure properly on boot:
-1.  Run `./nimbus.sh debug status` to check the `GCEStartup` scheduled task status.
-    *   **Healthy State**: State should be `Ready` or `Running`. `LastResult` should be `0x0` (success).
-2.  If the result is non-zero (e.g. `0x1`), view the startup log tail:
-    ```bash
-    ./nimbus.sh debug logs startup --tail 100
-    ```
-    Look for errors installing virtual display drivers, mounting the expandable VHDX game binary drive, or configuring Steam folders.
+The health criteria below are **asserted by the tool** — you do not need to eyeball tables.
+Run the check, read the failing `check` names, then follow the matching entry here.
 
-### B. Diagnosing Audio & Stream Muteness
-If Moonlight connects but there is no sound on the streaming client:
-1.  Run `./nimbus.sh debug check-audio`.
-2.  Inspect the **Audio Services Status**:
-    *   **Healthy State**: Both `Audiosrv` (Windows Audio) and `AudioEndpointBuilder` (Windows Audio Endpoint Builder) must be `Running`.
-3.  Inspect the **WASAPI Active Endpoints (Direct COM Query)**:
-    *   **Healthy State**: The Steam Streaming Speakers device ID `{a528e7f6-6760-491b-9142-14296d66b8a7}` must be listed under Render Endpoints.
-    *   **Healthy State**: `Default Render Device` must match that Steam Streaming Speakers device ID.
-4.  Run `./nimbus.sh debug check-sunshine`.
-    *   Check for log errors like `WASAPI: Failed to initialize...` or `audio_sink` errors, which mean Sunshine failed to bind to the active playback endpoint.
+### A. `gce.startup_task` fails
+The boot hydration did not complete. `lastResult` should be `0x0`; anything else means the
+startup script threw.
+```bash
+./nimbus.sh debug logs startup --tail 100   # if WinRM is up
+./nimbus.sh debug logs serial  --tail 200   # if it is not
+```
+Look for failures installing the virtual display driver, mounting the expandable VHDX, or
+configuring Steam library folders.
 
-### C. Diagnosing Display & Stream Resolution issues
-If the host resolution is stuck at `1280x800` or fails to capture:
-1.  Run `./nimbus.sh debug check-display`.
-2.  Inspect **Video Controllers**:
-    *   **Healthy State**: There must be an active NVIDIA L4 controller listed alongside the Virtual Display Driver (VDD) hardware adapter.
-3.  Inspect **PnP Display Devices**:
-    *   **Healthy State**: At least one display must have a status of `OK`.
-4.  Inspect **Virtual Display Driver (VDD) Settings File**:
-    *   **Healthy State**: Monitor count should be `1` (or more if multiple virtual displays are configured).
-    *   The `Configured Resolutions` list must include your client device's native resolution and target refresh rate (e.g., `3456x2234 @ 120Hz` or `2560x1600 @ 120Hz`).
+### B. `audio.*` fails — Moonlight connects but there is no sound
+* `audio.service.*` — `Audiosrv` / `AudioEndpointBuilder` are not running.
+* `audio.wasapi` reporting **no render endpoints at all** means the Steam virtual audio
+  drivers were never installed. `nimbus-startup.ps1` only installs them when
+  `C:\Program Files (x86)\Common Files\Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf`
+  exists — and **Steam does not ship that INF until Remote Play has initialized once**. On a
+  fresh image the startup script silently takes its `Write-Warning` branch. Confirm with:
+  ```bash
+  ./nimbus.sh debug run-cmd "Test-Path 'C:\Program Files (x86)\Common Files\Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf'"
+  ```
+  The fix is a human one: launch Steam in the stream so it stages its drivers.
+* `audio.steam_speakers` / `audio.default_render` — the endpoint `{a528e7f6-6760-491b-9142-14296d66b8a7}`
+  exists but is not the default. `nimbus-startup.ps1` sets this via `nircmd setdefaultsounddevice`
+  in the `SetSessionDefaults` task, which only runs in **Session 1**.
+* Then check `sunshine.log` for `WASAPI: Failed to initialize` or `audio_sink` errors, which
+  mean Sunshine could not bind the playback endpoint.
+
+### C. `display.*` fails — resolution stuck at 1280x800, or capture fails
+* `display.gpu` — no NVIDIA controller; the GRID driver install failed (`logs install-nvidia`).
+* `display.vdd_adapter` / `display.vdd_settings` — the Virtual Display Driver did not
+  instantiate. Remember `pnputil` alone does not create the device node; `nefconw.exe` must
+  stage `Root\MttVDD` (see the `access-vm` skill).
+* `display.pnp` — no display reporting `OK`, so there is nothing to capture.
+* A resolution list missing your client's native mode means `vdd_settings.xml` was
+  overwritten — the driver package resets it on extraction unless marked read-only.
+
+### D. `sunshine.process` reports Session 0
+This is the classic failure. Sunshine running in Session 0 **cannot capture the desktop or
+bind audio**. It must run as the `SunshineInteractive` scheduled task in Session 1; the
+`SunshineService` Windows service is deliberately disabled for exactly this reason.
+
+### E. `sunshine.pairing` warns
+Zero paired clients means `sunshine_state.json` was not restored from
+`gs://<bucket>/sunshine-config.zip`. Moonlight keys its host entry on the server `uniqueid`
+stored there, so a fresh identity forces a **manual re-pair** (a human must enter the PIN via
+`./nimbus.sh tunnel` → `https://127.0.0.1:47990`).
 
 ---
 
 ## 4. Retrieving Logs Programmatically
-Always use the specialized `logs` command rather than manually executing `Get-Content` commands:
-*   View Sunshine Service boot bindings and stream pairings:
-    ```bash
-    ./nimbus.sh debug logs sunshine --tail 50
-    ```
-*   View what occurred during the last VM shutdown cycle (such as save files compression and GCS sync):
-    ```bash
-    ./nimbus.sh debug logs shutdown --tail 80
-    ```
-*   View GCE Metadata script hooks and service logs:
-    ```bash
-    ./nimbus.sh debug logs gce --tail 30
-    ```
+
+Always use the specialized `logs` command rather than hand-writing `Get-Content` calls.
+
+| Type | Source | Use it for |
+| :--- | :--- | :--- |
+| `startup` | `C:\nimbus-startup.log` | Boot hydration: RAID, VHDX mount, saves restore, display/audio setup |
+| `shutdown` | `C:\nimbus-shutdown.log` | Save compression and GCS sync on the last stop |
+| `save-vhdx` | `C:\temp\save-vhdx.log` | The manual game-library persist utility |
+| `sunshine` | Sunshine `config\sunshine.log` | Stream bindings and pairing |
+| `install-choco` | `C:\install-choco-packages.log` | Packer bake: Chocolatey, Steam, Ludusavi |
+| `install-nvidia` | `C:\install-nvidia-grid.log` | Packer bake: GRID driver |
+| `install-sunshine` | `C:\install-sunshine.log` | Packer bake: Sunshine installer |
+| `install-tools-audio` | `C:\install-tools-audio.log` | Packer bake: NirCmd, MultiMonitorTool, audio services |
+| `install-vdd` | `C:\install-virtual-display.log` | Packer bake: virtual display driver + nefcon |
+| `gce` | Windows Application event log | GCE metadata script hooks |
+| `serial` | `gcloud ... get-serial-port-output` | **Works without WinRM** — see below |
+
+```bash
+./nimbus.sh debug logs startup --tail 100
+./nimbus.sh debug logs serial --tail 200
+```
+
+### The serial console is the escape hatch
+
+Every other log requires a working WinRM session, which requires the `josh_temple032`
+account, which is created *by* `nimbus-startup.ps1`. If the startup script fails early, the
+log explaining why is unreachable — a circular dependency.
+
+`logs serial` goes through `gcloud` instead of WinRM, needs no public IP and no
+credentials, and shows the guest agent's own transcript of the startup script. **Reach for
+it first when the VM boots but never becomes reachable.**

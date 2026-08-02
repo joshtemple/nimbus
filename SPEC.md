@@ -4,7 +4,7 @@ Project Nimbus: Ephemeral Cloud Gaming Workstation
 
 Project Nimbus is an infrastructure-as-code (IaC) architecture for a high-performance, stateless Windows gaming virtual machine on Google Cloud Platform (GCP). Designed for occasional use (e.g., 1-3 times a month), it optimizes for the absolute lowest resting cost (~$5/month) while eliminating the long boot-time delays traditionally associated with hydrating ephemeral storage from object storage.
 
-This is achieved by decoupling immutable data (game binaries bundled in a .vhdx) from mutable state (save files via Ludusavi), and leveraging GCP's internal network backbone to parallel-download the binaries to a striped NVMe array at speeds exceeding 700 MB/s. The system streams natively to a Mac using AV1 encoding via Moonlight and Sunshine.
+This is achieved by decoupling immutable data (game binaries bundled in a .vhdx) from mutable state (save files via Ludusavi), and leveraging GCP's internal network backbone to parallel-download the binaries to a local NVMe SSD. (Measured 2026-08-02: ~178 MB/s achieved against a ~345 MB/s disk write ceiling. The 700 MB/s figure previously claimed here was never measured.) The system streams natively to a Mac using AV1 encoding via Moonlight and Sunshine.
 
 2. Day 0 Initialization (Manual Bootstrapping)
 
@@ -37,7 +37,7 @@ Compute: g2-standard-4 (4 vCPU, 16GB RAM) running as a Spot Instance to minimize
 
 Accelerator: 1x NVIDIA L4 GPU (24GB VRAM) running NVIDIA vGPU (GRID) drivers. The L4 provides dual 8th-gen NVENC encoders with AV1 support.
 
-Ephemeral Storage: 2x 375GB Local NVMe SSDs. Physically attached to the host and destroyed on shutdown. Striped (RAID 0) on boot with 64KB cluster size to double write throughput.
+Ephemeral Storage: 1x 375GB Local NVMe SSD. Physically attached to the host and destroyed on shutdown, formatted with a 64KB cluster size. NOTE: g2-standard-4 supports exactly one local SSD -- earlier revisions describing a 2-disk RAID 0 array were incorrect and the striping code could never execute.
 
 Object Storage: A single-region Google Cloud Storage (GCS) Standard bucket in us-east4 to ensure unmetered, multi-gigabit hydration to the VM, and secure Terraform remote state storage.
 
@@ -135,7 +135,7 @@ resource "google_compute_instance" "gaming_vm" {
     }
   }
 
-  # 2x 375GB Local NVMe SSDs for Ephemeral Game Storage
+  # 1x 375GB Local NVMe SSD for Ephemeral Game Storage
   scratch_disk { interface = "NVME" }
   scratch_disk { interface = "NVME" }
 
@@ -163,9 +163,12 @@ Because GCP Spot instances can be preempted with a 30-second warning, relying on
 
 7. Cost Profile
 
-Because the VHDX is read-only during runtime and only the 5-10MB save state ZIP is uploaded on shutdown, egress costs are functionally zero.
+This section previously claimed "egress costs are functionally zero". That is true only of GCS->VM
+reads within a region. It ignored the actual product: Moonlight video leaving GCP is internet egress
+at ~$0.12/GB, which at 50 Mbps is ~$2.70/hour -- roughly 6x the compute cost and the single largest
+line item. See the Cost section of README.md.
 
 Compute (Spot g2-standard-4): ~$0.62 / hour
 Windows Server License: ~$0.16 / hour
 Total Runtime Cost: ~$0.78 / hour
-Resting Storage (250GB GCS Standard): ~$5.00 / month
+Resting Storage (18.35 GiB GCS Standard, measured): ~$0.37 / month; golden image <$1 / month

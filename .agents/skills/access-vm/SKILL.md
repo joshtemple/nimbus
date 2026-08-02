@@ -11,32 +11,50 @@ This guide is a highly valuable, localized "agent skill" document. It explains h
 
 ## 1. Remote Connectivity (WinRM)
 
-The VM is pre-configured with Windows Remote Management (WinRM) over HTTPS on port `5986`. Because the local machine connects via a secure network configuration, you can interact with it programmatically using the Python package `pywinrm`.
+The VM is pre-configured with Windows Remote Management (WinRM) over HTTPS on port `5986`.
 
-### Standard Python Connection Boilerplate
+### Prefer the existing CLI
+
+**Do not hand-roll a `winrm.Session`.** `./nimbus.sh debug` already resolves the VM's
+current ephemeral IP from `gcloud`, loads the password, and exposes a remote runner:
+
+```bash
+./nimbus.sh debug run-cmd "Get-Service SunshineService | Format-List | Out-String"
+./nimbus.sh debug write-file ./local-script.ps1 'C:\temp\script.ps1'
+```
+
+The IP changes on every boot and the password is never a literal — both are resolved at
+call time. Any snippet in this document that shows a hardcoded host or credential is wrong
+by construction.
+
+### If you genuinely need a raw session
+
+Resolve both values instead of hardcoding them:
 
 ```python
-import winrm
+import os, subprocess, winrm
 
-# VM connection parameters
-host = '34.86.157.187'  # Always verify current public IP via `./nimbus.sh status`
-username = 'josh_temple032'
-password = '8ocp8Bb@4??AcE,'
+host = subprocess.run(
+    ["gcloud", "compute", "instances", "describe", "nimbus-spot-rig",
+     "--zone", os.environ["NIMBUS_ZONE"], "--project", "nimbus-rig",
+     "--format", "get(networkInterfaces[0].accessConfigs[0].natIP)"],
+    capture_output=True, text=True, check=True).stdout.strip()
 
-print(f"Connecting to {host} via WinRM...")
+# Never inline the password. `./nimbus.sh debug` exports NIMBUS_PASSWORD for you,
+# resolving it from the macOS keychain (service "nimbus-vm") with the gitignored
+# .password file as a fallback.
+password = os.environ["NIMBUS_PASSWORD"]
+
 session = winrm.Session(
     f'https://{host}:5986/wsman',
-    auth=(username, password),
+    auth=("josh_temple032", password),
     server_cert_validation='ignore'
 )
-
-# Running PowerShell commands
-def run_powershell(cmd_string):
-    result = session.run_ps(cmd_string)
-    stdout = result.std_out.decode('utf-8', errors='ignore')
-    stderr = result.std_err.decode('utf-8', errors='ignore')
-    return stdout, stderr
 ```
+
+> The admin username is `josh_temple032`, but that account is created by
+> `nimbus-startup.ps1`. A **freshly baked Packer image has only `Administrator`** — pass
+> `--username Administrator` when debugging an image that has not run the startup script.
 
 ---
 
@@ -78,11 +96,13 @@ If a virtual disk (expandable `.vhdx`) is mounted globally by `SYSTEM`, Windows 
 To resolve this, the VHDX **must** be mounted under the active user's elevated security context using `-RunLevel Highest`:
 
 ```powershell
-# Create a script file on the VM
+# Create a script file on the VM.
+# NOTE: the VHDX lives at D:\nimbus\steam-library.vhdx (not D:\), matching
+# nimbus-startup.ps1, nimbus-shutdown.ps1, and save-vhdx.ps1.
 $mountScript = @"
-Dismount-DiskImage -ImagePath "D:\steam-library.vhdx" -ErrorAction SilentlyContinue
-Mount-DiskImage -ImagePath "D:\steam-library.vhdx" -PassThru
-Get-DiskImage -ImagePath "D:\steam-library.vhdx" | Get-Disk | Get-Partition | Where-Object { `$_.PartitionNumber -ne `$null } | Select-Object -First 1 | Set-Partition -NewDriveLetter E -ErrorAction SilentlyContinue
+Dismount-DiskImage -ImagePath "D:\nimbus\steam-library.vhdx" -ErrorAction SilentlyContinue
+Mount-DiskImage -ImagePath "D:\nimbus\steam-library.vhdx" -PassThru
+Get-DiskImage -ImagePath "D:\nimbus\steam-library.vhdx" | Get-Disk | Get-Partition | Where-Object { `$_.PartitionNumber -ne `$null } | Select-Object -First 1 | Set-Partition -NewDriveLetter E -ErrorAction SilentlyContinue
 icacls.exe E:\ /grant "josh_temple032:(OI)(CI)F" /T /Q
 icacls.exe E:\SteamLibrary /grant "josh_temple032:(OI)(CI)F" /T /Q
 "@
@@ -113,9 +133,15 @@ On headless Windows Server environments, software-only (root-enumerated) drivers
     New-Item -Path "HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver" -Force | Out-Null
     New-ItemProperty -Path "HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver" -Name "vddpath" -Value "C:\VirtualDisplayDriver\" -PropertyType String -Force | Out-Null
     ```
+    > **Known gap:** `scripts/packer/install-virtual-display.ps1` does *not* currently set
+    > this key. Verify it with `./nimbus.sh debug check-display` before assuming the
+    > driver is reading `vdd_settings.xml` from the expected location.
 *   **Setting Virtual Display as Primary Display**: When multiple displays are connected (the baseline headless display plus the virtual monitor), Windows will prioritize the baseline display as primary (coordinates `0, 0`). To force Windows and streaming applications (like Sunshine) to capture the virtual monitor, it must be designated as the Primary Display. Direct display configuration changes require interactive context Session 1. You can automate this by registering a one-shot task to execute NirSoft's `MultiMonitorTool.exe`:
     ```powershell
-    $action = New-ScheduledTaskAction -Execute "C:\temp\multimonitor\MultiMonitorTool.exe" -Argument "/SetPrimary \\.\DISPLAY6"
+    # MultiMonitorTool is baked into the image at C:\nimbus\tools\multimonitor\ by
+    # install-tools-audio.ps1; nimbus-startup.ps1 falls back to C:\temp\multimonitor\
+    # and re-downloads only if the baked copy is missing.
+    $action = New-ScheduledTaskAction -Execute "C:\nimbus\tools\multimonitor\MultiMonitorTool.exe" -Argument "/SetPrimary \\.\DISPLAY6"
     $principal = New-ScheduledTaskPrincipal -UserId "josh_temple032" -LogonType Interactive
     Register-ScheduledTask -TaskName "SetDisplay6Primary" -Action $action -Principal $principal -Force | Out-Null
     Start-ScheduledTask -TaskName "SetDisplay6Primary"

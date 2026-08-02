@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "permissions": {
+    "allow": [
+      "Bash(gcloud compute disks delete *)",
+      "Bash(gcloud compute disks list *)",
+      "Bash(gcloud compute firewall-rules delete *)",
+      "Bash(gcloud compute firewall-rules list *)",
+      "Bash(gcloud compute firewall-rules describe *)",
+      "Bash(gcloud compute instances create *)",
+      "Bash(gcloud compute instances delete *)",
+      "Bash(gcloud compute instances start *)",
+      "Bash(gcloud compute instances stop *)",
+      "Bash(gcloud compute instances list *)",
+      "Bash(gcloud compute instances describe *)",
+      "Bash(gcloud compute instances get-serial-port-output *)",
+      "Bash(gcloud compute instances get-guest-attributes *)",
+      "Bash(gcloud compute instances add-metadata *)",
+      "Bash(gcloud compute images list *)",
+      "Bash(gcloud compute images delete *)",
+      "Bash(gcloud compute machine-types describe *)",
+      "Bash(gcloud compute start-iap-tunnel *)",
+      "Bash(gcloud storage ls *)",
+      "Bash(gcloud storage cp *)",
+      "Bash(gcloud services list *)",
+      "Bash(terraform init *)",
+      "Bash(terraform validate *)",
+      "Bash(terraform plan *)",
+      "Bash(terraform apply *)",
+      "Bash(terraform destroy *)",
+      "Bash(terraform state *)",
+      "Bash(terraform output *)",
+      "Bash(packer validate *)",
+      "Bash(packer init *)",
+      "Bash(packer build *)",
+      "Bash(./nimbus.sh *)",
+      "Bash(security find-generic-password *)"
+    ],
+    "ask": [
+      "Bash(gcloud storage rm *)",
+      "Bash(gcloud storage buckets delete *)",
+      "Bash(gcloud storage buckets update *)",
+      "Bash(gcloud projects delete *)",
+      "Bash(gcloud iam service-accounts delete *)"
+    ]
+  }
+}

@@ -1,19 +1,17 @@
 $ErrorActionPreference = 'Stop'
 Start-Transcript -Path "C:\install-sunshine.log" -Append
 
-Write-Host "Downloading and installing latest official stable Sunshine release from GitHub..."
-# Fetch the list of releases to ensure we only get a true, stable, non-prerelease version
-$releasesUrl = "https://api.github.com/repos/LizardByte/Sunshine/releases"
+# Pinned rather than "latest stable": Sunshine is the single component whose behaviour most directly
+# determines whether a session works, and resolving it at bake time made the image non-reproducible.
+# Bump this deliberately and re-verify streaming after doing so.
+$SunshineTag = "v2026.516.143833"  # pinned 2026-08-02
+
+Write-Host "Downloading Sunshine $SunshineTag from GitHub..."
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-$releases = Invoke-RestMethod -Uri $releasesUrl -UseBasicParsing
-
-# Filter for the latest true stable release (prerelease = false and draft = false)
-$stableRelease = $releases | Where-Object { $_.prerelease -eq $false -and $_.draft -eq $false } | Select-Object -First 1
-
-if (-not $stableRelease) {
-    # Fallback to the /latest endpoint if the list query returns nothing
-    Write-Warning "Could not retrieve releases list, falling back to /releases/latest endpoint..."
-    $stableRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/LizardByte/Sunshine/releases/latest" -UseBasicParsing
+try {
+    $stableRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/LizardByte/Sunshine/releases/tags/$SunshineTag" -UseBasicParsing
+} catch {
+    throw "Pinned Sunshine release $SunshineTag could not be fetched: $($_.Exception.Message)"
 }
 
 # The installer assets can have varied casing (e.g. 'Sunshine-Windows-AMD64-installer.exe' or 'sunshine-windows-amd64-installer.exe')

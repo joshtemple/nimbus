@@ -28,10 +28,25 @@ Stop-Process -Name "ludusavi" -Force -ErrorAction SilentlyContinue
 Stop-ScheduledTask -TaskName "SunshineInteractive" -ErrorAction SilentlyContinue
 Stop-Process -Name "sunshine" -Force -ErrorAction SilentlyContinue
 
-# Give processes 5 seconds to gracefully write pending configurations/locks to disk
-Start-Sleep -Seconds 5
+# Quiesce the periodic pairing sync so it cannot race the authoritative shutdown upload below
+foreach ($t in @("SunshineStateSync", "NimbusSaveSync")) {
+    Disable-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null
+    Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
+}
+
+# Wait for the killed processes to actually exit rather than sleeping a flat 5s, which is pure
+# cost on the ~30s preemption path.
+$settle = 20
+while ($settle -gt 0 -and (Get-Process -Name "steam","sunshine","ludusavi" -ErrorAction SilentlyContinue)) {
+    Start-Sleep -Milliseconds 250
+    $settle--
+}
 
 # 4. Perform Game Save Backup via Ludusavi
+# Saves go FIRST. On the Spot preemption path the whole script has ~30s, and saves are the only
+# state here without a periodic sync -- NimbusSaveSync covers them only to a 5-minute granularity,
+# whereas SunshineStateSync has already persisted pairing within the last 60s. Spending the scarce
+# window re-uploading pairing state ahead of saves inverted the risk.
 $localSavesDir = "C:\temp\saves"
 $localSavesZip = "C:\temp\saves.zip"
 
@@ -56,26 +71,47 @@ if ($backupFiles.Count -gt 0) {
     Write-Host "No local game saves were detected or backed up by Ludusavi. Skipping zip upload."
 }
 
-# 4.1. Backup Sunshine pairing certificates and configuration
-Write-Host "Backing up Sunshine configurations..."
+# 5. Backup Sunshine identity and pairing state
+# Runs after the saves: SunshineStateSync has already pushed this within the last 60 seconds, so on
+# a truncated shutdown it is the more expendable of the two. On a graceful stop there is ample time
+# for both. sunshine_state.json carries the server uniqueid Moonlight keys its host entry on plus
+# the certificates of every paired client, so it still matters -- just less urgently.
 $sunshineConfigDir = "C:\Program Files\Sunshine\config"
+$sunshineStateFile = "$sunshineConfigDir\sunshine_state.json"
 $localSunshineZip = "C:\temp\sunshine-config.zip"
+
 if (Test-Path $sunshineConfigDir) {
-    if (Test-Path $localSunshineZip) { Remove-Item -Force $localSunshineZip }
-    if (!(Test-Path "C:\temp")) { New-Item -ItemType Directory -Path "C:\temp" -Force | Out-Null }
-    
-    # Compress Sunshine config files (excluding logs)
-    Compress-Archive -Path "$sunshineConfigDir\apps.json", "$sunshineConfigDir\sunshine.conf", "$sunshineConfigDir\credentials" -DestinationPath $localSunshineZip -CompressionLevel Fastest -Force
-    
-    Write-Host "Uploading sunshine-config.zip to GCS (gs://$BucketName/sunshine-config.zip)..."
-    gcloud storage cp $localSunshineZip "gs://$BucketName/sunshine-config.zip"
-    Remove-Item -Path $localSunshineZip -Force -ErrorAction SilentlyContinue
-    Write-Host "Sunshine configuration backup completed successfully."
+    try {
+        if (!(Test-Path "C:\temp")) { New-Item -ItemType Directory -Path "C:\temp" -Force | Out-Null }
+        if (Test-Path $localSunshineZip) { Remove-Item -Force $localSunshineZip }
+
+        if (!(Test-Path $sunshineStateFile)) {
+            Write-Warning "sunshine_state.json is absent. No Moonlight pairing exists to persist for the next session."
+        }
+
+        $pathsToCompress = @()
+        foreach ($candidate in @($sunshineStateFile, "$sunshineConfigDir\apps.json", "$sunshineConfigDir\sunshine.conf", "$sunshineConfigDir\credentials")) {
+            if (Test-Path $candidate) { $pathsToCompress += $candidate }
+        }
+
+        if ($pathsToCompress.Count -gt 0) {
+            Compress-Archive -Path $pathsToCompress -DestinationPath $localSunshineZip -CompressionLevel Fastest -Force
+
+            Write-Host "Uploading sunshine-config.zip to GCS (gs://$BucketName/sunshine-config.zip)..."
+            gcloud storage cp $localSunshineZip "gs://$BucketName/sunshine-config.zip"
+            Remove-Item -Path $localSunshineZip -Force -ErrorAction SilentlyContinue
+            Write-Host "Sunshine configuration backup completed successfully."
+        } else {
+            Write-Warning "Sunshine configuration directory is empty. Nothing to back up."
+        }
+    } catch {
+        Write-Warning "Sunshine configuration backup failed: $($_.Exception.Message)"
+    }
 } else {
     Write-Warning "Sunshine configuration directory not found at $sunshineConfigDir. Skipping backup."
 }
 
-# 5. Dismount the Game VHDX to Maintain Disk Integrity
+# 6. Dismount the Game VHDX to Maintain Disk Integrity
 $vhdxPath = "D:\nimbus\steam-library.vhdx"
 if (Test-Path $vhdxPath) {
     Write-Host "Dismounting VHDX disk image to prevent filesystem corruption..."
