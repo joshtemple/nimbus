@@ -83,59 +83,62 @@ nimbus_ready_state() {
         --query-path=nimbus/ready --format="value(value)" 2>/dev/null
 }
 
-# Sunshine comes up well before the game library finishes hydrating, so these are separate signals.
-# You can connect and use the desktop while nimbus/library is still unset; Steam just won't see
-# E:\SteamLibrary yet.
+# Set once the game library is mounted at E:\ and saves are restored.
+# Sunshine comes up earlier than this, but a rig you cannot launch a game on is not ready, so
+# nothing user-facing treats nimbus/ready alone as done. The early Sunshine launch is kept because
+# it means a hydration failure still leaves a reachable desktop to debug from.
 nimbus_library_state() {
     gcloud compute instances get-guest-attributes "$VM_NAME" \
         --zone="$ZONE" --project="$PROJECT" \
         --query-path=nimbus/library --format="value(value)" 2>/dev/null
 }
 
-wait_for_sunshine() {
-    local max_wait=600
+# Blocks until the rig is actually playable: streaming up AND the game library mounted.
+wait_for_rig() {
+    local max_wait=900
     local start=$SECONDS
     local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
     local spin_idx=1
     local last_poll=-10
-    local state=""
+    local ready="" library="" phase="Booting Windows and configuring the session"
 
-    print_status "Waiting for the rig to report ready..."
-    print_status "This rig hydrates on boot: initialising the local SSD, downloading the Steam VHDX,"
-    print_status "restoring saves via Ludusavi, configuring displays, and starting Sunshine."
-    print_status "Press [Space] or 's' to bypass the wait and launch Moonlight immediately."
+    print_status "Preparing your rig. This takes about 5 minutes."
+    print_status "Press [Space] to stop waiting and connect early (games may not be mounted yet)."
     echo ""
 
     while (( SECONDS - start < max_wait )); do
         local elapsed=$(( SECONDS - start ))
 
-        # The guest-attribute lookup is a real API call, so poll it every 5s rather than every frame.
+        # Each lookup is a real API call, so poll every 5s rather than every animation frame.
         if (( elapsed - last_poll >= 5 )); then
             last_poll=$elapsed
-            state="$(nimbus_ready_state)"
-            if [[ "$state" == "1" ]]; then
+            ready="$(nimbus_ready_state)"
+
+            if [[ "$ready" == "0" ]]; then
                 echo -ne "\r\033[K"
-                print_success "Rig reported ready. Sunshine is running interactively."
-                if [[ "$(nimbus_library_state)" != "1" ]]; then
-                    print_warning "Game library is still hydrating -- you can connect now, but Steam"
-                    print_warning "will not see E:\\SteamLibrary until it finishes."
-                fi
-                return 0
-            elif [[ "$state" == "0" ]]; then
-                echo -ne "\r\033[K"
-                print_warning "Rig finished booting but Sunshine is NOT in an interactive session."
-                print_warning "Streaming will likely show a black screen. Check: $0 debug logs startup"
+                print_error "Sunshine is not running in an interactive session -- streaming would show"
+                print_error "a black screen. Inspect with: ${SCRIPT_NAME} debug logs startup"
                 return 1
+            fi
+
+            if [[ "$ready" == "1" ]]; then
+                phase="Streaming ready, downloading your game library"
+                library="$(nimbus_library_state)"
+                if [[ "$library" == "1" ]]; then
+                    echo -ne "\r\033[K"
+                    print_success "Rig is ready to play. ($(( elapsed / 60 ))m $(( elapsed % 60 ))s)"
+                    return 0
+                fi
             fi
         fi
 
         local spin_char="${spinner[spin_idx]}"
-        echo -ne "\r\033[K\033[1;36m[$spin_char]\033[0m Waiting for streaming rig to hydrate... (${elapsed}s elapsed)"
+        echo -ne "\r\033[K\033[1;36m[$spin_char]\033[0m ${phase}... (${elapsed}s)"
 
         if read -t 0.5 -k 1 key; then
             if [[ "$key" == " " || "$key" == "s" || "$key" == "S" || "$key" == $'\n' ]]; then
                 echo -ne "\r\033[K"
-                print_warning "Wait bypassed by user. The rig may not be ready yet."
+                print_warning "Connecting early. Steam may not see E:\\SteamLibrary yet."
                 return 0
             fi
         fi
@@ -144,45 +147,23 @@ wait_for_sunshine() {
     done
 
     echo -ne "\r\033[K"
-    print_warning "Timed out after ${max_wait}s waiting for the rig to report ready. Proceeding anyway..."
-    return 1
-}
-
-# Provision the VM in the first zone with Spot capacity. Terraform is the only path that creates the
-# instance, so both the cold-start and the stockout-migration cases reduce to the same loop -- they
-# were previously two near-identical copies.
-# Sets ZONE on success. Returns 1 if every candidate is exhausted.
-provision_in_first_available_zone() {
-    local zones=("$@")
-    local candidate_zone cand_region
-
-    for candidate_zone in "${zones[@]}"; do
-        cand_region="${candidate_zone%-*}"
-        if [[ "$cand_region" != "us-east4" ]]; then
-            print_warning "Zone $candidate_zone is in $cand_region; hydration will bill cross-region GCS egress."
-        fi
-
-        print_status "Attempting to provision VM in zone $candidate_zone..."
-        if (cd "${SCRIPT_DIR}/terraform" && terraform apply -var="zone=$candidate_zone" -var="region=$cand_region" -auto-approve); then
-            print_success "VM provisioned and started in zone $candidate_zone."
-            ZONE="$candidate_zone"
-            return 0
-        fi
-        print_warning "No capacity in $candidate_zone. Trying the next zone..."
-    done
-
+    print_warning "Rig did not become playable within $(( max_wait / 60 )) minutes."
+    if [[ "$ready" == "1" ]]; then
+        print_warning "Streaming is up but the game library never mounted."
+        print_warning "Inspect with: ${SCRIPT_NAME} debug logs startup --tail 100"
+    fi
     return 1
 }
 
 usage() {
     echo "Usage: ${SCRIPT_NAME} {start|stop|status|tunnel|debug}"
     echo "  start [--any-region]"
-    echo "          - Boots up the Spot instance and retrieves the Moonlight streaming IP."
-    echo "            Hunts us-east4 only by default; --any-region widens the search at the"
-    echo "            cost of cross-region GCS egress on every boot."
-    echo "  stop    - Stops the instance gracefully (automatically executing GCS save backup)."
-    echo "  status  - Displays VM power state, public IP, and active sessions."
-    echo "  tunnel  - Initiates the secure SSH tunnel to access Sunshine settings."
+    echo "          - Brings the rig up and waits until it is ready to play (~5 min),"
+    echo "            then prints the Moonlight host IP. Hunts us-east4 only by default;"
+    echo "            --any-region widens the search but bills cross-region egress."
+    echo "  stop    - Backs up saves to GCS and destroys the rig. Run this when you finish."
+    echo "  status  - Shows whether the rig is OFFLINE, PREPARING, or READY TO PLAY."
+    echo "  tunnel  - Opens an IAP tunnel to the Sunshine console (https://127.0.0.1:47990)."
     echo "  debug   - Launches the diagnostic suite (run with --help for options)."
     exit 1
 }
@@ -247,24 +228,27 @@ case "$1" in
             --format="get(networkInterfaces[0].accessConfigs[0].natIP)")
         
         print_success "Public IP: $PUBLIC_IP"
-        echo "--------------------------------------------------------"
-        echo "Moonlight Config Instructions:"
-        echo "  1. Open Moonlight on your Mac."
-        echo "  2. Add host with IP: $PUBLIC_IP"
-        echo "  3. Start a secure SSH tunnel in another terminal if pairing is needed:"
-        echo "     $0 tunnel"
-        echo "--------------------------------------------------------"
-        
-        # Wait for Sunshine hydration to complete before offering to launch Moonlight
-        wait_for_sunshine
-        
-        # Interactive launcher
-        echo -n "Do you want to launch the Moonlight stream automatically? [y/n] "
-        read -k 1 choice
         echo ""
-        if [[ "$choice" =~ ^[Yy]$ ]]; then
-            print_status "Launching Moonlight and connecting to '$PUBLIC_IP'..."
-            open -a Moonlight --args stream "$PUBLIC_IP" "Desktop"
+
+        # Blocks until the rig is genuinely playable, not merely streamable.
+        if wait_for_rig; then
+            echo "--------------------------------------------------------"
+            echo "  Moonlight host IP:  $PUBLIC_IP"
+            echo "  (the IP is new every session -- add it as a fresh host)"
+            echo "  Pairing needed?     ${SCRIPT_NAME} tunnel  ->  https://127.0.0.1:47990"
+            echo "--------------------------------------------------------"
+
+            echo -n "Launch Moonlight now? [y/n] "
+            read -k 1 choice
+            echo ""
+            if [[ "$choice" =~ ^[Yy]$ ]]; then
+                print_status "Launching Moonlight and connecting to '$PUBLIC_IP'..."
+                open -a Moonlight --args stream "$PUBLIC_IP" "Desktop"
+            fi
+        else
+            print_error "The rig is not ready to play. It is still running and still billing --"
+            print_error "run '${SCRIPT_NAME} stop' if you are not going to use it."
+            exit 1
         fi
         ;;
 
@@ -321,23 +305,23 @@ case "$1" in
                 ;;
         esac
 
-        # Determine Stream Status
+        # READY means playable. Streaming coming up before the library is an implementation detail,
+        # not a state worth reporting as ready -- a rig you cannot launch a game on is still PREPARING.
         if [[ "$VM_STATUS" = "RUNNING" ]]; then
             if [[ -n "$PUBLIC_IP" ]]; then
-                # Uses the rig's own readiness marker, not a port probe. See wait_for_sunshine.
                 case "$(nimbus_ready_state)" in
                     1)
                         if [[ "$(nimbus_library_state)" == "1" ]]; then
-                            STREAM_STATUS_FORMATTED="\033[1;32mREADY (Interactive, library mounted)\033[0m"
+                            STREAM_STATUS_FORMATTED="\033[1;32mREADY TO PLAY\033[0m"
                         else
-                            STREAM_STATUS_FORMATTED="\033[1;32mREADY\033[0m \033[1;36m(library still hydrating)\033[0m"
+                            STREAM_STATUS_FORMATTED="\033[1;36mPREPARING (downloading game library)\033[0m"
                         fi
                         ;;
-                    0) STREAM_STATUS_FORMATTED="\033[1;31mDEGRADED (Sunshine not interactive)\033[0m" ;;
-                    *) STREAM_STATUS_FORMATTED="\033[1;36mPENDING (booting...)\033[0m" ;;
+                    0) STREAM_STATUS_FORMATTED="\033[1;31mFAILED (Sunshine not interactive)\033[0m" ;;
+                    *) STREAM_STATUS_FORMATTED="\033[1;36mPREPARING (booting)\033[0m" ;;
                 esac
             else
-                STREAM_STATUS_FORMATTED="\033[1;33mPENDING (No Public IP)\033[0m"
+                STREAM_STATUS_FORMATTED="\033[1;36mPREPARING (no public IP yet)\033[0m"
             fi
         else
             STREAM_STATUS_FORMATTED="\033[1;30mOFFLINE\033[0m"

@@ -49,16 +49,18 @@ packer init nimbus.pkr.hcl
 ./nimbus.sh start
 ```
 
-It hunts for Spot capacity, boots the VM, and prints a public IP. **Write the IP down** — it's
-different every session.
-
-You'll see it report ready after about 3 minutes:
+It hunts for Spot capacity, boots the VM, downloads your game library, and waits until the rig is
+actually playable. **This takes about 5 minutes** — you'll see live progress:
 
 ```
-[Nimbus] Rig reported ready. Sunshine is running interactively.
+[⠹] Booting Windows and configuring the session... (95s)
+[⠼] Streaming ready, downloading your game library... (188s)
+[Nimbus] Rig is ready to play. (5m 1s)
 ```
 
-Say **no** to the "launch Moonlight automatically?" prompt. You haven't paired yet.
+Then it prints the host IP. **Write it down** — it's different every session.
+
+Say **no** to the "Launch Moonlight now?" prompt this first time. You haven't paired yet.
 
 ### Step 2 — Open the Sunshine console
 
@@ -83,8 +85,8 @@ Moonlight's tile for the host stops showing a padlock.
 
 Click the host, then **Desktop**. You're streaming.
 
-Steam needs a login the first time. Your game library appears on `E:\` about two minutes after the
-rig reports ready — you can use the desktop before then.
+Steam needs a login the first time. Your games are already mounted on `E:\` — `start` doesn't return
+until they are.
 
 ### Step 5 — Stop the rig
 
@@ -116,19 +118,23 @@ If it isn't, pairing didn't persist and you'll pair again next time.
 ## Every session after this
 
 ```bash
-./nimbus.sh start     # note the new IP
+./nimbus.sh start     # ~5 min, then answer 'y' to launch Moonlight
 ./nimbus.sh stop      # when you're done
 ```
 
 The IP changes each session, so add a new host in Moonlight each time and delete the stale one.
+
+If you ever want to get in before the library finishes, press **Space** during the wait — but Steam
+won't see your games until hydration completes.
 
 ---
 
 ## When something breaks
 
 ```bash
-./nimbus.sh status                        # is it up? is it actually ready?
-./nimbus.sh debug all                     # connectivity, audio, display, Sunshine
+./nimbus.sh status                        # OFFLINE / PREPARING / READY TO PLAY
+./nimbus.sh debug all                     # connectivity, library, audio, display, Sunshine
+./nimbus.sh debug check-library            # games missing from Steam?
 ./nimbus.sh debug logs startup --tail 100 # what happened during boot
 ./nimbus.sh debug logs serial             # works even when the VM is unreachable
 ```

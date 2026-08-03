@@ -585,6 +585,69 @@ Write-Output "{JSON_MARKER}"
 """
 
 
+LIBRARY_PS = f"""
+$vhdx = "D:\\nimbus\\steam-library.vhdx"
+$e = Get-Volume -DriveLetter E -ErrorAction SilentlyContinue
+$d = Get-Volume -DriveLetter D -ErrorAction SilentlyContinue
+$lib = "E:\\SteamLibrary"
+$common = "E:\\SteamLibrary\\steamapps\\common"
+$games = @()
+if (Test-Path $common) {{
+    $games = @(Get-ChildItem -Path $common -Directory -ErrorAction SilentlyContinue | ForEach-Object {{ $_.Name }})
+}}
+$out = [PSCustomObject]@{{
+    vhdxPresent   = (Test-Path $vhdx)
+    vhdxSizeGB    = if (Test-Path $vhdx) {{ [math]::Round((Get-Item $vhdx).Length / 1GB, 2) }} else {{ $null }}
+    scratchGB     = if ($d) {{ [math]::Round($d.Size / 1GB, 1) }} else {{ $null }}
+    libraryMounted = ($null -ne $e)
+    librarySizeGB = if ($e) {{ [math]::Round($e.Size / 1GB, 1) }} else {{ $null }}
+    libraryFreeGB = if ($e) {{ [math]::Round($e.SizeRemaining / 1GB, 1) }} else {{ $null }}
+    steamLibDir   = (Test-Path $lib)
+    games         = $games
+}}
+Write-Output "{JSON_MARKER}"
+$out | ConvertTo-Json -Compress -Depth 4
+"""
+
+
+def diag_library(session, rep):
+    """The game library is what makes the rig usable; Sunshine being up is not enough."""
+    rep.header("Game Library Diagnostics")
+
+    data, raw, stderr = run_ps_json(session, LIBRARY_PS)
+    if data is None:
+        rep.record("library.query", FAIL, f"could not query library state: {(stderr or raw)[:200]}")
+        return
+
+    if data.get("scratchGB"):
+        rep.record("library.scratch", OK, f"local SSD mounted at D: ({data['scratchGB']} GB)")
+    else:
+        rep.record("library.scratch", FAIL, "D: not mounted -- local SSD never initialised")
+
+    if data.get("vhdxPresent"):
+        rep.record("library.vhdx", OK, f"steam-library.vhdx hydrated ({data.get('vhdxSizeGB')} GB)")
+    else:
+        rep.record("library.vhdx", FAIL, "steam-library.vhdx absent -- hydration did not complete")
+
+    if data.get("libraryMounted"):
+        rep.record(
+            "library.mounted",
+            OK,
+            f"E: mounted ({data.get('librarySizeGB')} GB, {data.get('libraryFreeGB')} GB free)",
+        )
+    else:
+        rep.record("library.mounted", FAIL, "E: not mounted -- Steam cannot see any games")
+
+    if not data.get("steamLibDir"):
+        rep.record("library.steamdir", WARN, "E:\\SteamLibrary missing")
+
+    games = as_list(data.get("games"))
+    if games:
+        rep.record("library.games", OK, f"{len(games)} installed: {', '.join(sorted(games)[:6])}")
+    else:
+        rep.record("library.games", WARN, "no games installed under E:\\SteamLibrary\\steamapps\\common")
+
+
 def diag_sunshine(session, rep):
     rep.header("Sunshine Streaming Diagnostics")
 
@@ -776,6 +839,7 @@ def build_parser():
     subparsers.add_parser("check-audio", help="Diagnose audio endpoints, services, and WASAPI bindings")
     subparsers.add_parser("check-display", help="Query display adapters, monitors, and the virtual display driver")
     subparsers.add_parser("check-sunshine", help="Verify Sunshine runtime, pairing state, and log alerts")
+    subparsers.add_parser("check-library", help="Verify the game library is hydrated and mounted at E:")
 
     log_parser = subparsers.add_parser("logs", help="Fetch remote log tails")
     log_parser.add_argument("type", choices=LOG_TYPES, help="Which log to retrieve")
@@ -861,12 +925,17 @@ def main():
         if diag_status(session, rep):
             diag_display(session, rep)
 
+    elif cmd == "check-library":
+        if diag_status(session, rep):
+            diag_library(session, rep)
+
     elif cmd == "check-sunshine":
         if diag_status(session, rep):
             diag_sunshine(session, rep)
 
     elif cmd == "all":
         if diag_status(session, rep):
+            diag_library(session, rep)
             diag_audio(session, rep)
             diag_display(session, rep)
             diag_sunshine(session, rep)

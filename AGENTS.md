@@ -55,8 +55,14 @@ audio. See also the readiness trap in Rules, item 6.
 5. **hydration**: local SSD init, VHDX download + mount, Steam library config, Ludusavi restore,
    register `NimbusSaveSync` + `NimbusIdleWatchdog`, publish `nimbus/library`.
 
-Steps 4 and 5 are deliberately in that order: hydration is ~2/3 of the script and nothing in it is a
-prerequisite for streaming. Measured: rig is streamable ~120 s before the library is mounted.
+Steps 4 and 5 are deliberately in that order, but **not so the user can connect early**. Hydration is
+~2/3 of the script and nothing in it is a prerequisite for Sunshine, so launching Sunshine first means
+a hydration failure still leaves a reachable desktop to debug from instead of an unreachable VM.
+
+**User-facing tooling must treat `nimbus/ready` alone as NOT ready.** A rig you cannot launch a game
+on is not a usable deploy. `wait_for_rig` blocks on `nimbus/ready` AND `nimbus/library`; `status`
+reports `PREPARING` until both are set. The two markers exist so the wait can show meaningful
+progress and so diagnostics can tell the phases apart — never to advertise a half-ready rig.
 
 ## Rules that cost real money to rediscover
 
@@ -76,9 +82,9 @@ prerequisite for streaming. Measured: rig is streamable ~120 s before the librar
    `diskpart`, `icacls`, and `pnputil` failures pass silently unless you check `$LASTEXITCODE`.
 6. **An open port 47989 does NOT mean the rig is ready.** `SunshineService` starts during Windows
    boot and answers HTTP 200 within ~16 s of instance creation — roughly 3 minutes before the rig is
-   usable — and that instance runs in Session 0 where it cannot capture the desktop. Use the
-   `nimbus/ready` guest attribute, which is only written once a `sunshine` process is confirmed with
-   `SessionId > 0`.
+   usable — and that instance runs in Session 0 where it cannot capture the desktop. Use the guest
+   attributes: `nimbus/ready` (a `sunshine` process with `SessionId > 0`) and `nimbus/library`
+   (games mounted at `E:\`). **Ready to a user means both.**
 7. **Guest attributes survive a stop/start.** They live on the instance, so a restarted VM still
    advertises the previous run's `nimbus/ready=1`. The startup script clears them first thing.
    (Destroy/recreate is unaffected — a new instance has none.)
@@ -132,7 +138,12 @@ along with the next bake), Nearline for the VHDX (break-even at best), or hydrat
 
 ## Measured performance facts
 
-* Startup script: **~161 s**. Rig streamable at ~40 s; library mounted at ~161 s.
+* **Zero to playable: ~5 minutes** from `./nimbus.sh start`. Breakdown: ~17 s instance creation,
+  ~130 s GCE provisioning + Windows booting twice (its own sysprep/specialize reboot), then a ~161 s
+  startup script. Streaming comes up at ~40 s into the script and the library at ~161 s, but only the
+  latter is "ready" as far as anything user-facing is concerned.
+* The startup script is now only ~22% of time-to-playable. The dominant remaining cost is Windows
+  booting twice, which is inherent to a sysprepped image — treat ~5 min as close to the floor.
 * VHDX hydration: **~178 MB/s** against a measured **345 MB/s** local-SSD write ceiling. A perfect
   copy pipeline would save only ~50 s — **not worth chasing.** If hydration ever needs to be
   genuinely fast (roughly >60-80 GB of games), the answer is a snapshot-backed PD hydrated lazily,
@@ -171,6 +182,7 @@ rejected by the server."
 ```bash
 ./nimbus.sh debug all                 # human-readable
 ./nimbus.sh debug all --json | jq     # machine-readable
+./nimbus.sh debug check-library       # D:/vhdx/E: mount chain + installed games
 ./nimbus.sh debug logs startup --tail 100
 ./nimbus.sh debug logs serial         # works even when WinRM is dead (no tunnel needed)
 ```
