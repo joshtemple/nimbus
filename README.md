@@ -1,198 +1,147 @@
-# Project Nimbus: Ephemeral Cloud Gaming Workstation on GCP
+# Project Nimbus
 
-Project Nimbus is an Infrastructure-as-Code setup for a stateless Windows Server 2022 cloud gaming
-workstation on Google Cloud Platform. The VM is created on demand and destroyed afterwards, so resting
-cost is **under $1.50/month** (GCS + the golden image) and you pay for compute only while playing.
-It streams **120Hz AV1** to Apple Silicon Macs.
+A cloud gaming rig that only exists while you're playing it. A Windows VM with an NVIDIA L4 boots on
+demand in Google Cloud, streams 120Hz AV1 to your Mac over Moonlight, and is destroyed when you stop.
+Between sessions you pay for storage only — under $1.50/month.
 
-> **The dominant cost is streaming egress, not compute.** See [Cost](#-cost) before you tune anything.
-
----
-
-## 📂 Project Architecture & Directory Layout
-
-To maintain a clean and modular workspace, the repository is organized as follows:
-
-```text
-nimbus/
-├── nimbus.sh                       # Local CLI controller (start/stop/status/tunnel/debug)
-├── nimbus.pkr.hcl                  # Packer Golden Image baking pipeline HCL
-├── CLAUDE.md                       # Agent/contributor guide (AGENTS.md symlinks here)
-├── SPEC.md                         # Original architecture specification document
-├── terraform/
-│   ├── providers.tf                # Terraform backend & provider setup
-│   ├── variables.tf                # Terraform environment variables
-│   ├── nimbus.tf                   # Terraform compute & networking declarations
-│   └── outputs.tf                  # Terraform deployment output keys
-├── scripts/
-│   ├── nimbus-debug.py             # WinRM diagnostics suite (via ./nimbus.sh debug)
-│   ├── lifecycle/                  # Executed ON THE VM, delivered as GCE metadata
-│   │   ├── nimbus-startup.ps1      #   Boot script (storage, VHDX hydration, saves restore)
-│   │   ├── nimbus-shutdown.ps1     #   Shutdown script (process flush, saves GCS sync)
-│   │   └── save-vhdx.ps1           #   Manual utility to persist new game installs to GCS
-│   └── packer/                     # Provisioner scripts executed during the Packer bake
-│       ├── install-nvidia-grid.ps1      # Silent GRID/vWS GPU driver install
-│       ├── install-choco-packages.ps1   # Installs Chocolatey, Steam, Ludusavi
-│       ├── install-sunshine.ps1         # Installs the Sunshine streaming host
-│       ├── install-tools-audio.ps1      # NirCmd, MultiMonitorTool, audio services
-│       ├── install-virtual-display.ps1  # Signed Virtual Display Driver (120Hz)
-│       └── run-packer-auto-zone.sh      # Multi-zone bake wrapper for Spot stockouts
-└── .agents/skills/                 # Agent skills (.claude/skills symlinks here)
-    ├── access-vm/                  #   Remote scripting & Session 0/1 security contexts
-    └── debug-vm/                   #   Diagnostics playbook keyed to failing checks
-```
+This page is a tutorial: follow it top to bottom and you'll be streaming. It does not explain how any
+of it works; see [Where to go next](#where-to-go-next).
 
 ---
 
-## ⚡ Technical Highlights
+## First-time setup
 
-### 🚀 Decoupled Stateless Gaming
-Keeping a gaming VM's disk around costs ~$30–$50/month. Nimbus keeps game data in a **Standard GCS
-bucket (`gs://nimbus-rig-data`)** instead and destroys the VM between sessions.
-*   **Immutable data**: games live in a virtual disk (`steam-library.vhdx`), hydrated on boot and
-    uploaded only via the manual `save-vhdx.ps1` helper. Same-region reads are free.
-*   **Mutable data**: saves are captured by **Ludusavi**, synced to GCS every 5 minutes during play
-    *and* on shutdown — the periodic sync is what survives a Spot preemption, which only grants a
-    30-second warning that the shutdown script cannot finish inside.
+You need these installed locally: `gcloud`, `terraform`, `packer`, `uv`, and
+[Moonlight](https://moonlight-stream.org/).
 
-### 🏎️ Ephemeral Local NVMe
-`g2-standard-4` provides **one** 375GB local NVMe SSD, formatted with a 64KB allocation unit.
-Measured sequential write: **~345 MB/s**; hydration currently achieves ~178 MB/s.
-
-> Earlier revisions of this document described a 2-disk RAID 0 array. That was never real — the
-> machine type supports a single local SSD, and the striping code could not execute.
-
-### 📺 120Hz Apple Silicon Native Streaming
-Sunshine on the host streams native AV1 video directly to Moonlight on your Mac, utilizing:
-*   An indirect Virtual Display Driver pre-seeded with native MacBook Pro liquid retina pixel configurations (`3024x1964` and `3456x2234` at **120Hz**).
-*   Dual hardware 8th-Gen NVENC AV1 encoders on the GCP **NVIDIA L4 GPU**.
-
----
-
-## 🛠️ CLI Quick Start
-
-Use the custom local CLI script `nimbus.sh` to manage your gaming lifecycle from your Mac:
+**1. Create the two GCS buckets.** Terraform does not manage these.
 
 ```bash
-# 1. Boot up your Spot instance and get your public streaming IP
-./nimbus.sh start
-#    Hunts us-east4 only by default. --any-region widens the search but bills
-#    cross-region GCS egress on every boot.
-
-# 2. Open a secure IAP tunnel to the Sunshine web UI (https://127.0.0.1:47990)
-./nimbus.sh tunnel
-
-# 3. View active rig statistics
-./nimbus.sh status
-
-# 4. Shut down the VM (automatically triggers the Ludusavi GCS backup)
-./nimbus.sh stop
-```
-
-> ⚠️ `stop` stops the VM and then runs `terraform destroy` to eliminate resting boot-disk
-> cost. The stop-then-destroy order matters: destroying without stopping first skips the
-> guest shutdown script that backs up your saves.
-
-### 🩺 Diagnostics
-
-`./nimbus.sh debug` runs a health suite over WinRM. Every check reports `ok`/`warn`/`fail`
-and the **exit code is meaningful**, so it can be scripted:
-
-```bash
-./nimbus.sh debug all                  # full suite: connectivity, audio, display, Sunshine
-./nimbus.sh debug all --json | jq      # machine-readable results
-./nimbus.sh debug check-audio          # stream is silent?
-./nimbus.sh debug check-display        # stuck at 1280x800?
-./nimbus.sh debug logs startup --tail 100
-./nimbus.sh debug logs serial          # works even when WinRM is unreachable
-```
-
-If the rig boots but never becomes reachable, start with `logs serial` — every other log
-requires WinRM, which requires an account the startup script itself creates.
-
----
-
-## 💰 Cost
-
-Measured 2026-08-02. List prices — check your billing export before acting on them.
-
-### Resting (VM destroyed)
-
-| Item | Cost |
-|---|---|
-| GCS `nimbus-rig-data` (18.35 GiB Standard, us-east4) | ~$0.37/mo |
-| Golden image (billed on compressed size) | <$1/mo |
-| **Total** | **under $1.50/mo** |
-
-Nothing else should exist between sessions. If `gcloud compute disks list` shows anything, something
-leaked — see the Packer cleanup note below.
-
-### Per hour of play
-
-| Item | Cost/hr |
-|---|---|
-| Spot `g2-standard-4` | ~$0.25–0.35 |
-| Windows Server licence (billed per vCPU, **no Spot discount**) | $0.16 |
-| **Compute subtotal** | **~$0.45** |
-| Streaming egress @ 20 Mbps (current) | ~$1.08 |
-| Streaming egress @ 60 Mbps | ~$3.24 |
-
-**Egress is the dominant cost — up to ~6× compute.** The single most effective saving available is
-capping the bitrate in Moonlight's client settings:
-
-> **Moonlight is set to 20 Mbps** (was 60). AV1 on an L4 holds up well there, and the change cut
-> the per-hour cost from $3.69 to $1.53 — more than doubling the play time affordable on a
-> $5–10/month budget. This is a client-side setting on the Mac; nothing in this repo enforces it:
->
-> ```bash
-> defaults write com.moonlight-stream.Moonlight bitrate -int 20000
-> ```
->
-> If the picture is visibly soft in a fast-moving game, step up to 25–30 Mbps and re-check the cost
-> table above — every 10 Mbps is roughly $0.54/hour.
-
-Because the licence is per-vCPU, `g2-standard-8` doubles it to $0.32/hr on top of the larger machine.
-
-### Guardrails in place
-
-- **Idle watchdog** (`NimbusIdleWatchdog` on the VM) shuts the rig down after ~20 minutes with no
-  Moonlight client connected, with a 25-minute grace from boot. This is the real control — a
-  forgotten VM overnight otherwise costs more than a year of resting spend.
-- **Budget alert**: $30/month with notifications at 50/90/100%. Alerts only; GCP budgets cannot cap.
-- **Cross-region opt-in**: `./nimbus.sh start` hunts `us-east4` only unless given `--any-region`,
-  because hydrating from another region bills egress on every boot.
-- **Packer disk cleanup**: `run-packer-auto-zone.sh` sweeps the temp disks Packer leaks when a build
-  aborts on a Spot stockout. Eight of these once accumulated to ~$16/month.
-
----
-
-## 📝 Deployment Flow
-
-### Phase 1: GCS Bootstrapping
-```bash
-# Create the Terraform Remote State bucket (with versioning)
 gcloud storage buckets create gs://nimbus-rig-tfstate --project=nimbus-rig --location=us-east4
-gcloud storage buckets update gs://nimbus-rig-tfstate --versioning
-
-# Create the Game Data & Saves bucket (without versioning)
-gcloud storage buckets create gs://nimbus-rig-data --project=nimbus-rig --location=us-east4
+gcloud storage buckets update  gs://nimbus-rig-tfstate --versioning
+gcloud storage buckets create gs://nimbus-rig-data    --project=nimbus-rig --location=us-east4
 ```
 
-### Phase 2: Packer Golden Image Bake
-```bash
-# Run from the repo root: the template references ./scripts/packer/*
-packer init nimbus.pkr.hcl
-packer build nimbus.pkr.hcl
+You also need billing enabled and an L4 GPU quota of at least 1 in `us-east4`.
 
-# Or hunt across zones automatically when G2/L4 Spot capacity is short
+**2. Store the VM password in your keychain.** Everything reads it from here.
+
+```bash
+security add-generic-password -U -s nimbus-vm -a josh_temple032 -w 'your-password-here'
+```
+
+**3. Bake the golden image.** Takes ~20 minutes. Bakes fail on transient tunnel errors roughly half
+the time — just run it again.
+
+```bash
+export PKR_VAR_winrm_password=$(security find-generic-password -s nimbus-vm -a josh_temple032 -w)
+packer init nimbus.pkr.hcl
 ./scripts/packer/run-packer-auto-zone.sh
 ```
 
-### Phase 3: Terraform Deploy
+---
+
+## Your first stream
+
+### Step 1 — Start the rig
+
 ```bash
-# Terraform must run from terraform/ -- running it from the repo root
-# initializes a second, incorrect backend.
-cd terraform
-terraform init
-terraform apply
+./nimbus.sh start
 ```
+
+It hunts for Spot capacity, boots the VM, and prints a public IP. **Write the IP down** — it's
+different every session.
+
+You'll see it report ready after about 3 minutes:
+
+```
+[Nimbus] Rig reported ready. Sunshine is running interactively.
+```
+
+Say **no** to the "launch Moonlight automatically?" prompt. You haven't paired yet.
+
+### Step 2 — Open the Sunshine console
+
+In a second terminal:
+
+```bash
+./nimbus.sh tunnel
+```
+
+Open **https://127.0.0.1:47990** and accept the certificate warning. Sunshine will ask you to create
+a username and password for its web console — do that now.
+
+### Step 3 — Pair Moonlight
+
+1. In Moonlight, click **Add Host** and enter the IP from Step 1.
+2. Moonlight shows a **four-digit PIN**.
+3. Back in the Sunshine console, go to **PIN**, type the PIN, and click Send.
+
+Moonlight's tile for the host stops showing a padlock.
+
+### Step 4 — Play
+
+Click the host, then **Desktop**. You're streaming.
+
+Steam needs a login the first time. Your game library appears on `E:\` about two minutes after the
+rig reports ready — you can use the desktop before then.
+
+### Step 5 — Stop the rig
+
+**Do this every time.** A session costs about **$1.53/hour**, which is most of a month's budget in a
+single forgotten evening.
+
+```bash
+./nimbus.sh stop
+```
+
+This backs up your saves to GCS and destroys the VM.
+
+> There's a safety net — the rig shuts itself down after ~20 minutes with no Moonlight client
+> connected — but don't rely on it.
+
+### Step 6 — Confirm your pairing was saved
+
+Only needed after your first pairing. Wait a minute after pairing before you stop, then:
+
+```bash
+gcloud storage cp gs://nimbus-rig-data/sunshine-config.zip /tmp/sc.zip && unzip -l /tmp/sc.zip
+```
+
+If `sunshine_state.json` is listed, the rig remembered you and your next session won't ask for a PIN.
+If it isn't, pairing didn't persist and you'll pair again next time.
+
+---
+
+## Every session after this
+
+```bash
+./nimbus.sh start     # note the new IP
+./nimbus.sh stop      # when you're done
+```
+
+The IP changes each session, so add a new host in Moonlight each time and delete the stale one.
+
+---
+
+## When something breaks
+
+```bash
+./nimbus.sh status                        # is it up? is it actually ready?
+./nimbus.sh debug all                     # connectivity, audio, display, Sunshine
+./nimbus.sh debug logs startup --tail 100 # what happened during boot
+./nimbus.sh debug logs serial             # works even when the VM is unreachable
+```
+
+Start with `logs serial` if the rig never becomes reachable — every other log needs WinRM, and WinRM
+needs an account the boot script creates.
+
+---
+
+## Where to go next
+
+| | |
+|---|---|
+| [AGENTS.md](AGENTS.md) | How it works, the rules that cost money to rediscover, the cost model, and what's still unverified |
+| [SPEC.md](SPEC.md) | Original architecture specification |
+| [plans/](plans/) | Measured results, failures, and open items |
