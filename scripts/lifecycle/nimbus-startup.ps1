@@ -915,9 +915,22 @@ if (`$paths.Count -eq 0) { exit 0 }
 `$previous = if (Test-Path `$markerFile) { Get-Content `$markerFile -Raw } else { "" }
 if (`$hash -eq `$previous.Trim()) { exit 0 }
 
+# Stage into a mirror of Steam's own layout before zipping. Compress-Archive given a list of file
+# paths flattens them to the archive root, so loginusers.vdf restored to Steam\ instead of
+# Steam\config\ -- Steam never saw it, stayed logged out, and the next sync then backed up only
+# what it could find and overwrote the good copy.
+`$stage = "C:\temp\steam-auth-stage"
+if (Test-Path `$stage) { Remove-Item -Recurse -Force `$stage }
+New-Item -ItemType Directory -Path "`$stage\config" -Force | Out-Null
+foreach (`$p in `$paths) {
+    if (`$p -like "*\config\*") { Copy-Item `$p "`$stage\config\" -Force }
+    else { Copy-Item `$p "`$stage\" -Force }
+}
+
 if (!(Test-Path "C:\temp")) { New-Item -ItemType Directory -Path "C:\temp" -Force | Out-Null }
 if (Test-Path `$zipPath) { Remove-Item -Force `$zipPath }
-Compress-Archive -Path `$paths -DestinationPath `$zipPath -CompressionLevel Fastest -Force
+Compress-Archive -Path "`$stage\*" -DestinationPath `$zipPath -CompressionLevel Fastest -Force
+Remove-Item -Recurse -Force `$stage -ErrorAction SilentlyContinue
 
 gcloud storage cp `$zipPath "gs://$BucketName/steam-auth.zip"
 if (`$LASTEXITCODE -eq 0) {

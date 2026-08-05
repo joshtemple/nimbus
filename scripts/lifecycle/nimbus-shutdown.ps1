@@ -137,7 +137,17 @@ if (Test-Path $steamRoot) {
         }
 
         if ($steamPaths.Count -gt 0) {
-            Compress-Archive -Path $steamPaths -DestinationPath $localSteamZip -CompressionLevel Fastest -Force
+            # Stage into a mirror of Steam's layout: Compress-Archive given a list of file paths
+            # flattens them, which restored loginusers.vdf to Steam\ instead of Steam\config\.
+            $stage = "C:\temp\steam-auth-stage"
+            if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+            New-Item -ItemType Directory -Path "$stage\config" -Force | Out-Null
+            foreach ($p in $steamPaths) {
+                if ($p -like "*\config\*") { Copy-Item $p "$stage\config\" -Force }
+                else { Copy-Item $p "$stage\" -Force }
+            }
+            Compress-Archive -Path "$stage\*" -DestinationPath $localSteamZip -CompressionLevel Fastest -Force
+            Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
             Write-Host "Uploading steam-auth.zip to GCS (gs://$BucketName/steam-auth.zip)..."
             gcloud storage cp $localSteamZip "gs://$BucketName/steam-auth.zip"
             if ($LASTEXITCODE -eq 0) {
