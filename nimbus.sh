@@ -135,12 +135,19 @@ wait_for_rig() {
         local spin_char="${spinner[spin_idx]}"
         echo -ne "\r\033[K\033[1;36m[$spin_char]\033[0m ${phase}... (${elapsed}s)"
 
-        if read -t 0.5 -k 1 key; then
-            if [[ "$key" == " " || "$key" == "s" || "$key" == "S" || "$key" == $'\n' ]]; then
-                echo -ne "\r\033[K"
-                print_warning "Connecting early. Steam may not see E:\\SteamLibrary yet."
-                return 0
+        # `read -k` needs a terminal; without one it fails instantly instead of waiting 0.5s, which
+        # turns this into a busy loop that pegs a core and floods the log. Only offer the
+        # skip-the-wait key when there is a tty to read it from.
+        if [[ -t 0 ]]; then
+            if read -t 0.5 -k 1 key; then
+                if [[ "$key" == " " || "$key" == "s" || "$key" == "S" || "$key" == $'\n' ]]; then
+                    echo -ne "\r\033[K"
+                    print_warning "Connecting early. Steam may not see E:\\SteamLibrary yet."
+                    return 0
+                fi
             fi
+        else
+            sleep 0.5
         fi
 
         spin_idx=$(( (spin_idx % 10) + 1 ))
