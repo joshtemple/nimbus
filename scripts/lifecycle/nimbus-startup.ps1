@@ -266,12 +266,23 @@ $audioScriptPath = "C:\temp\set_default_audio.ps1"
 $audioScriptContent = @'
 $ErrorActionPreference = "Stop"
 
-$endpoint = Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue |
-    Where-Object { $_.FriendlyName -like "*(Steam Streaming Speakers)*" -and $_.Status -eq "OK" } |
-    Select-Object -First 1
+# This runs seconds after pnputil installed the driver, and the audio ENDPOINT appears some time
+# after the device does. Firing once lost that race on a cold boot and left the microphone bound as
+# the default, which streams silence -- while the task still reported success. Wait for it.
+$endpoint = $null
+$deadline = 90
+while (-not $endpoint -and $deadline -gt 0) {
+    $endpoint = Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue |
+        Where-Object { $_.FriendlyName -like "*(Steam Streaming Speakers)*" -and $_.Status -eq "OK" } |
+        Select-Object -First 1
+    if (-not $endpoint) {
+        Start-Sleep -Seconds 3
+        $deadline -= 3
+    }
+}
 
 if (-not $endpoint) {
-    Write-Warning "Steam Streaming Speakers render endpoint not found; leaving the default device alone."
+    Write-Warning "Steam Streaming Speakers render endpoint never appeared; leaving the default device alone."
     exit 1
 }
 
@@ -341,16 +352,39 @@ if (!(Test-Path `$mmtPath)) {
     Remove-Item -Path "C:\temp\multimonitor\multimonitor.zip" -Force
 }
 if (Test-Path `$mmtPath) {
+    # Sunshine captures whichever display is PRIMARY. This runs seconds after the virtual display
+    # driver was installed, and on a cold boot /SetPrimary silently did nothing that early -- the
+    # NVIDIA adapter kept the slot and the rig streamed its 1280x800 desktop instead of the VDD.
+    # MultiMonitorTool reports no error when that happens, so retry until the promotion is visible.
+    Add-Type -AssemblyName System.Windows.Forms
     `$csvPath = "C:\temp\monitors.txt"
-    & `$mmtPath /scomma `$csvPath
-    if (Test-Path `$csvPath) {
-        `$monitors = Import-Csv -Path `$csvPath
-        `$vddMonitor = `$monitors | Where-Object { `$_.Adapter -like "*Virtual Display*" -or `$_.`"Monitor Name`" -like "*VDD*" -or `$_.`"Short Monitor ID`" -eq "MTT1337" } | Select-Object -First 1
-        if (`$vddMonitor) {
-            `$vddName = `$vddMonitor.Name
-            & `$mmtPath /SetPrimary `$vddName
+    `$promoted = `$false
+    `$attempts = 10
+
+    while (-not `$promoted -and `$attempts -gt 0) {
+        & `$mmtPath /scomma `$csvPath
+        Start-Sleep -Seconds 2
+        if (Test-Path `$csvPath) {
+            `$monitors = Import-Csv -Path `$csvPath
+            `$vddMonitor = `$monitors | Where-Object { `$_.Adapter -like "*Virtual Display*" -or `$_.`"Monitor Name`" -like "*VDD*" -or `$_.`"Short Monitor ID`" -eq "MTT1337" } | Select-Object -First 1
+            if (`$vddMonitor) {
+                if (`$vddMonitor.Primary -eq "Yes") {
+                    `$promoted = `$true
+                } else {
+                    & `$mmtPath /SetPrimary `$vddMonitor.Name
+                    Start-Sleep -Seconds 3
+                }
+            }
+            Remove-Item -Path `$csvPath -Force -ErrorAction SilentlyContinue
         }
-        Remove-Item -Path `$csvPath -Force -ErrorAction SilentlyContinue
+        `$attempts -= 1
+        if (-not `$promoted) { Start-Sleep -Seconds 2 }
+    }
+
+    if (`$promoted) {
+        Write-Host "Virtual Display Driver promoted to primary."
+    } else {
+        Write-Warning "Could not make the Virtual Display Driver primary; the stream may capture the wrong display."
     }
 }
 "@
