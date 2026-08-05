@@ -93,6 +93,17 @@ nimbus_library_state() {
         --query-path=nimbus/library --format="value(value)" 2>/dev/null
 }
 
+# The startup script sets nimbus/ready=0 as its FIRST action, to invalidate a previous run's markers
+# (they survive a stop/start). It writes the real verdict ~40s later, immediately followed by
+# nimbus/boot-seconds. So ready=0 on its own means "still booting", and only ready=0 WITH
+# boot-seconds set means Sunshine genuinely failed to reach an interactive session. Treating the
+# invalidation write as a verdict aborted every single boot.
+nimbus_boot_seconds() {
+    gcloud compute instances get-guest-attributes "$VM_NAME" \
+        --zone="$ZONE" --project="$PROJECT" \
+        --query-path=nimbus/boot-seconds --format="value(value)" 2>/dev/null
+}
+
 # Blocks until the rig is actually playable: streaming up AND the game library mounted.
 wait_for_rig() {
     local max_wait=900
@@ -114,7 +125,7 @@ wait_for_rig() {
             last_poll=$elapsed
             ready="$(nimbus_ready_state)"
 
-            if [[ "$ready" == "0" ]]; then
+            if [[ "$ready" == "0" && -n "$(nimbus_boot_seconds)" ]]; then
                 echo -ne "\r\033[K"
                 print_error "Sunshine is not running in an interactive session -- streaming would show"
                 print_error "a black screen. Inspect with: ${SCRIPT_NAME} debug logs startup"
@@ -349,7 +360,13 @@ case "$1" in
                             STREAM_STATUS_FORMATTED="\033[1;36mPREPARING (downloading game library)\033[0m"
                         fi
                         ;;
-                    0) STREAM_STATUS_FORMATTED="\033[1;31mFAILED (Sunshine not interactive)\033[0m" ;;
+                    0)
+                        if [[ -n "$(nimbus_boot_seconds)" ]]; then
+                            STREAM_STATUS_FORMATTED="\033[1;31mFAILED (Sunshine not interactive)\033[0m"
+                        else
+                            STREAM_STATUS_FORMATTED="\033[1;36mPREPARING (booting)\033[0m"
+                        fi
+                        ;;
                     *) STREAM_STATUS_FORMATTED="\033[1;36mPREPARING (booting)\033[0m" ;;
                 esac
             else
