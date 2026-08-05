@@ -160,20 +160,62 @@ Write-NimbusTiming "Sunshine pairing restore"
 # 6. Configure and Ensure Streaming Services are Active
 Write-Host "Configuring Sunshine secure remote access..."
 
-$allowedLine = "origin_web_ui_allowed = wan"
-if (Test-Path $sunshineConfigFile) {
-    $content = Get-Content $sunshineConfigFile
-    if ($content -notcontains $allowedLine) {
-        $content = $content | Where-Object { $_ -notmatch "^origin_web_ui_allowed\s*=" }
-        $content += $allowedLine
-        Set-Content -Path $sunshineConfigFile -Value $content -Force
-        Write-Host "Updated sunshine.conf to allow GCP IAP / Sunshine Web UI access."
-    } else {
-        Write-Host "sunshine.conf already configured for GCP IAP / Sunshine Web UI access."
+# origin_web_ui_allowed: reach the web UI through the IAP tunnel.
+# dd_resolution_option / dd_refresh_rate_option: let the host desktop follow the mode Moonlight asks
+#   for. Without these Sunshine captures the desktop as-is, and the Virtual Display Driver mirrors
+#   the client's *native* panel -- 3456x2234 on a MacBook. That is 3.7x the pixels of 1080p sharing
+#   the same bitrate, which is why a correctly configured rig streamed a soft picture.
+$sunshineSettings = [ordered]@{
+    "origin_web_ui_allowed"   = "wan"
+    "dd_resolution_option"    = "auto"
+    "dd_refresh_rate_option"  = "auto"
+}
+
+$content = @()
+if (Test-Path $sunshineConfigFile) { $content = @(Get-Content $sunshineConfigFile) }
+
+$changed = $false
+foreach ($key in $sunshineSettings.Keys) {
+    $desired = "$key = $($sunshineSettings[$key])"
+    if ($content -notcontains $desired) {
+        $content = @($content | Where-Object { $_ -notmatch "^\s*$key\s*=" })
+        $content += $desired
+        $changed = $true
     }
+}
+
+if ($changed) {
+    Set-Content -Path $sunshineConfigFile -Value $content -Force
+    Write-Host "Updated sunshine.conf (IAP web UI access, client-driven resolution)."
 } else {
-    Set-Content -Path $sunshineConfigFile -Value $allowedLine -Force
-    Write-Host "Created sunshine.conf with GCP IAP / Sunshine Web UI access enabled."
+    Write-Host "sunshine.conf already has the expected settings."
+}
+
+# The stock Steam tile runs steam://open/bigpicture. Sunshine runs elevated here -- it has to, its
+# config lives under Program Files -- and an elevated Sunshine cannot hand a child process down to
+# the interactive user, so EVERY cmd fails with 5 (ACCESS_DENIED) and Moonlight reports "Failed to
+# start the specified application". Strip the command so the tile just opens the stream; Steam is
+# started separately below, in the session where it actually works.
+$appsFile = Join-Path (Split-Path $sunshineConfigFile) "apps.json"
+if (Test-Path $appsFile) {
+    try {
+        $appsJson = Get-Content $appsFile -Raw | ConvertFrom-Json
+        $appsChanged = $false
+        foreach ($app in $appsJson.apps) {
+            foreach ($prop in @("cmd", "auto-detach", "wait-all", "elevated")) {
+                if ($app.PSObject.Properties.Name -contains $prop) {
+                    $app.PSObject.Properties.Remove($prop)
+                    $appsChanged = $true
+                }
+            }
+        }
+        if ($appsChanged) {
+            $appsJson | ConvertTo-Json -Depth 6 | Set-Content -Path $appsFile -Encoding UTF8 -Force
+            Write-Host "Stripped unlaunchable commands from apps.json."
+        }
+    } catch {
+        Write-Warning "Could not patch apps.json: $_"
+    }
 }
 
 Write-NimbusTiming "Sunshine config"
@@ -609,6 +651,59 @@ if (!(Test-Path $steamAppsDir)) { New-Item -ItemType Directory -Path $steamAppsD
 Set-Content -Path "$steamConfigDir\\libraryfolders.vdf" -Value $vdfContent -Force
 Set-Content -Path "$steamAppsDir\\libraryfolders.vdf" -Value $vdfContent -Force
 Write-Host "Steam Library folders file initialized."
+
+# Restore the Steam session saved by the shutdown script. The ssfn* machine-authorisation tokens and
+# loginusers.vdf are what let Steam skip the emailed Steam Guard code, so without them every fresh
+# rig lands on the login page. Restored before Steam is launched below.
+$steamRoot = "C:\Program Files (x86)\Steam"
+$steamAuthZip = "C:\temp\steam-auth.zip"
+if (!(Test-Path "C:\temp")) { New-Item -ItemType Directory -Path "C:\temp" -Force | Out-Null }
+
+$gcsSteamAuthPath = "gs://$BucketName/steam-auth.zip"
+
+# gcloud.cmd, not gcloud, and an explicit $LASTEXITCODE check: the bare name resolves to a wrapper
+# that does not reliably set it, and Invoke-Gcloud returns the exit code rather than a boolean --
+# where 0 means success, so testing it directly would invert the result.
+$oldEAP = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$null = gcloud.cmd storage objects describe $gcsSteamAuthPath 2>$null
+$steamAuthExists = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $oldEAP
+
+if ($steamAuthExists) {
+    Write-Host "Restoring saved Steam session from GCS..."
+    $null = Invoke-Gcloud storage cp $gcsSteamAuthPath $steamAuthZip
+    if (Test-Path $steamAuthZip) {
+        try {
+            Expand-Archive -Path $steamAuthZip -DestinationPath $steamRoot -Force
+            Write-Host "Steam session restored; login should not require a fresh 2FA code."
+        } catch {
+            Write-Warning "Could not expand steam-auth.zip: $_"
+        }
+        Remove-Item -Path $steamAuthZip -Force -ErrorAction SilentlyContinue
+    }
+} else {
+    Write-Host "No saved Steam session in GCS. Steam will require a login and 2FA this session."
+}
+
+# Launch Steam Big Picture in the interactive session. Sunshine cannot do this itself: it runs
+# elevated (its config lives under Program Files) and an elevated Sunshine cannot hand a child
+# process down to the interactive user, so every app command fails with 5. Starting Steam here means
+# the Moonlight tile only has to open the stream.
+$bigPictureTask = "NimbusSteamBigPicture"
+$steamExe = "$steamRoot\steam.exe"
+if (Test-Path $steamExe) {
+    # No -RunLevel Highest: Steam must run unelevated, which is precisely what Sunshine could not do.
+    $bpAction = New-ScheduledTaskAction -Execute $steamExe -Argument "-- steam://open/bigpicture"
+    $bpPrincipal = New-ScheduledTaskPrincipal -UserId "josh_temple032" -LogonType Interactive
+    $bpTrigger = New-ScheduledTaskTrigger -AtLogOn -User "josh_temple032"
+    Register-ScheduledTask -TaskName $bigPictureTask -Action $bpAction -Principal $bpPrincipal `
+        -Trigger $bpTrigger -Force | Out-Null
+    Start-ScheduledTask -TaskName $bigPictureTask
+    Write-Host "Steam Big Picture launched in the interactive session."
+} else {
+    Write-Warning "steam.exe not found at $steamExe; skipping Big Picture launch."
+}
 
 Write-NimbusTiming "Steam library config"
 

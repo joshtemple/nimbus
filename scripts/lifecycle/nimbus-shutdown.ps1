@@ -111,6 +111,49 @@ if (Test-Path $sunshineConfigDir) {
     Write-Warning "Sunshine configuration directory not found at $sunshineConfigDir. Skipping backup."
 }
 
+# 5b. Persist the Steam session so the next rig does not need a fresh login + 2FA.
+#
+# The VHDX carries game binaries on E:, but Steam's authorisation lives on the ephemeral C: drive,
+# so every destroy/recreate otherwise lands on the login page with an emailed Steam Guard code.
+# The ssfn* files are the machine-authorisation tokens and loginusers.vdf records the remembered
+# account; together they are what let Steam skip the second factor.
+#
+# These are credential-equivalent. They are only ever written to the private nimbus bucket
+# (uniform bucket-level access, public access prevention enforced, readable by the project and the
+# gaming service account). Treat losing that bucket as losing the Steam session.
+$steamRoot = "C:\Program Files (x86)\Steam"
+$localSteamZip = "C:\temp\steam-auth.zip"
+
+if (Test-Path $steamRoot) {
+    try {
+        if (!(Test-Path "C:\temp")) { New-Item -ItemType Directory -Path "C:\temp" -Force | Out-Null }
+        if (Test-Path $localSteamZip) { Remove-Item -Force $localSteamZip }
+
+        $steamPaths = @()
+        $steamPaths += @(Get-ChildItem -Path $steamRoot -Filter "ssfn*" -File -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName })
+        foreach ($candidate in @("$steamRoot\config\loginusers.vdf", "$steamRoot\config\config.vdf")) {
+            if (Test-Path $candidate) { $steamPaths += $candidate }
+        }
+
+        if ($steamPaths.Count -gt 0) {
+            Compress-Archive -Path $steamPaths -DestinationPath $localSteamZip -CompressionLevel Fastest -Force
+            Write-Host "Uploading steam-auth.zip to GCS (gs://$BucketName/steam-auth.zip)..."
+            gcloud storage cp $localSteamZip "gs://$BucketName/steam-auth.zip"
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "Steam session backup completed successfully."
+            } else {
+                Write-Warning "Steam session upload failed with exit code $LASTEXITCODE."
+            }
+            Remove-Item -Path $localSteamZip -Force -ErrorAction SilentlyContinue
+        } else {
+            Write-Warning "No Steam authorisation files found. The next rig will need a fresh login."
+        }
+    } catch {
+        Write-Warning "Steam session backup failed: $($_.Exception.Message)"
+    }
+}
+
 # 6. Dismount the Game VHDX to Maintain Disk Integrity
 $vhdxPath = "D:\nimbus\steam-library.vhdx"
 if (Test-Path $vhdxPath) {

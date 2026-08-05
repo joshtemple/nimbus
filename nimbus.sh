@@ -198,6 +198,48 @@ provision_in_first_available_zone() {
     return 1
 }
 
+# Moonlight's client settings are the single biggest quality-per-dollar lever, and they live on the
+# Mac rather than in this repo. Bitrate is fixed, so every extra pixel and every extra frame divides
+# the same budget:
+#   * 2560x1600 rather than the panel's native 3456x2234 -- 3.7x the pixels of 1080p sharing 20 Mbps
+#     is what made the stream look soft, and egress is billed on bitrate so this costs nothing.
+#   * 60 fps rather than 120 -- at a fixed bitrate, halving the frame rate doubles the bits per
+#     frame. Also free.
+# Moonlight rewrites its plist when it quits, so writing these under a running Moonlight would be
+# silently discarded. Skip and tell the user instead of lying about having applied them.
+MOONLIGHT_DOMAIN="com.moonlight-stream.Moonlight"
+MOONLIGHT_WIDTH=2560
+MOONLIGHT_HEIGHT=1600
+MOONLIGHT_FPS=60
+MOONLIGHT_BITRATE=20000
+
+configure_moonlight() {
+    if ! defaults read "$MOONLIGHT_DOMAIN" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    if pgrep -x Moonlight >/dev/null 2>&1; then
+        print_warning "Moonlight is running, so its stream settings were left alone (it overwrites"
+        print_warning "them on quit). Quit Moonlight and rerun to apply ${MOONLIGHT_WIDTH}x${MOONLIGHT_HEIGHT} @ ${MOONLIGHT_FPS}fps."
+        return 0
+    fi
+
+    local current_w current_h current_fps
+    current_w="$(defaults read "$MOONLIGHT_DOMAIN" width 2>/dev/null)"
+    current_h="$(defaults read "$MOONLIGHT_DOMAIN" height 2>/dev/null)"
+    current_fps="$(defaults read "$MOONLIGHT_DOMAIN" fps 2>/dev/null)"
+
+    if [[ "$current_w" == "$MOONLIGHT_WIDTH" && "$current_h" == "$MOONLIGHT_HEIGHT" && "$current_fps" == "$MOONLIGHT_FPS" ]]; then
+        return 0
+    fi
+
+    defaults write "$MOONLIGHT_DOMAIN" width -int "$MOONLIGHT_WIDTH"
+    defaults write "$MOONLIGHT_DOMAIN" height -int "$MOONLIGHT_HEIGHT"
+    defaults write "$MOONLIGHT_DOMAIN" fps -int "$MOONLIGHT_FPS"
+    defaults write "$MOONLIGHT_DOMAIN" bitrate -int "$MOONLIGHT_BITRATE"
+    print_status "Moonlight set to ${MOONLIGHT_WIDTH}x${MOONLIGHT_HEIGHT} @ ${MOONLIGHT_FPS}fps, ${MOONLIGHT_BITRATE} kbps (was ${current_w:-?}x${current_h:-?} @ ${current_fps:-?}fps)."
+}
+
 usage() {
     echo "Usage: ${SCRIPT_NAME} {start|stop|status|tunnel|debug}"
     echo "  start [--any-region]"
@@ -285,6 +327,7 @@ case "$1" in
             read -k 1 choice
             echo ""
             if [[ "$choice" =~ ^[Yy]$ ]]; then
+                configure_moonlight
                 print_status "Launching Moonlight and connecting to '$PUBLIC_IP'..."
                 open -a Moonlight --args stream "$PUBLIC_IP" "Desktop"
             fi
