@@ -215,8 +215,77 @@ if (Test-Path $microphoneInf) {
 $sessionScriptPath = "C:\temp\configure_session.ps1"
 if (!(Test-Path "C:\temp")) { New-Item -ItemType Directory -Path "C:\temp" -Force | Out-Null }
 
+# Bind the default render endpoint by device rather than by name. The Steam Streaming Microphone
+# also publishes a render endpoint whose friendly name is literally "Speakers" -- exactly what
+# `nircmd setdefaultsounddevice Speakers` matched on -- so which device won was a coin flip, and
+# when the microphone won, Sunshine captured it and the stream was silent.
+# Written as a literal here-string: the C# below must reach disk verbatim, unexpanded.
+$audioScriptPath = "C:\temp\set_default_audio.ps1"
+$audioScriptContent = @'
+$ErrorActionPreference = "Stop"
+
+$endpoint = Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue |
+    Where-Object { $_.FriendlyName -like "*(Steam Streaming Speakers)*" -and $_.Status -eq "OK" } |
+    Select-Object -First 1
+
+if (-not $endpoint) {
+    Write-Warning "Steam Streaming Speakers render endpoint not found; leaving the default device alone."
+    exit 1
+}
+
+$endpointId = $endpoint.InstanceId.Substring($endpoint.InstanceId.LastIndexOf('\') + 1)
+
+$policyConfig = @"
+using System;
+using System.Runtime.InteropServices;
+
+[Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IPolicyConfig
+{
+    int GetMixFormat(string deviceName, IntPtr format);
+    int GetDeviceFormat(string deviceName, bool isDefault, IntPtr format);
+    int ResetDeviceFormat(string deviceName);
+    int SetDeviceFormat(string deviceName, IntPtr endpointFormat, IntPtr mixFormat);
+    int GetProcessingPeriod(string deviceName, bool isDefault, IntPtr defaultPeriod, IntPtr minimumPeriod);
+    int SetProcessingPeriod(string deviceName, IntPtr period);
+    int GetShareMode(string deviceName, IntPtr mode);
+    int SetShareMode(string deviceName, IntPtr mode);
+    int GetPropertyValue(string deviceName, bool fxStore, IntPtr key, IntPtr value);
+    int SetPropertyValue(string deviceName, bool fxStore, IntPtr key, IntPtr value);
+    int SetDefaultEndpoint(string deviceName, int role);
+    int SetEndpointVisibility(string deviceName, bool visible);
+}
+
+[ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")]
+public class CPolicyConfigClient { }
+
+// The coclass -> interface cast has to happen in C#: PowerShell's cast operator does not perform
+// the COM QueryInterface, so [IPolicyConfig](New-Object CPolicyConfigClient) fails outright.
+public static class AudioDefault
+{
+    public static int SetDefault(string deviceId, int role)
+    {
+        IPolicyConfig config = (IPolicyConfig)(new CPolicyConfigClient());
+        return config.SetDefaultEndpoint(deviceId, role);
+    }
+}
+"@
+
+if (-not ("AudioDefault" -as [type])) { Add-Type -TypeDefinition $policyConfig }
+
+# eConsole = 0, eMultimedia = 1, eCommunications = 2. Sunshine captures console/multimedia; all
+# three are set so nothing can drift back to the microphone endpoint.
+foreach ($role in 0, 1, 2) {
+    $hr = [AudioDefault]::SetDefault($endpointId, $role)
+    if ($hr -ne 0) { Write-Warning "SetDefaultEndpoint role $role failed (hr=0x$('{0:X8}' -f $hr))" }
+}
+
+Write-Host "Default render endpoint bound to $($endpoint.FriendlyName)."
+'@
+Set-Content -Path $audioScriptPath -Value $audioScriptContent -Force
+
 $sessionScriptContent = @"
-nircmd.exe setdefaultsounddevice Speakers
+& powershell.exe -ExecutionPolicy Bypass -NoProfile -File "$audioScriptPath"
 `$mmtPath = "C:\nimbus\tools\multimonitor\MultiMonitorTool.exe"
 if (!(Test-Path `$mmtPath)) {
     `$mmtPath = "C:\temp\multimonitor\MultiMonitorTool.exe"
