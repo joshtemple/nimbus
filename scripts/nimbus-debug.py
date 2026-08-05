@@ -588,6 +588,118 @@ def diag_display(session, rep):
         rep.record("display.vdd_settings", FAIL, f"monitorCount={monitor_count}, expected >= 1")
 
 
+# Sunshine captures whatever display is PRIMARY, so a rig can pass every other display check and
+# still stream a small, soft picture because the NVIDIA adapter won the primary slot instead of the
+# Virtual Display Driver. That is invisible from Session 0: EnumDisplaySettings there describes
+# Session 0's own phantom desktop (typically 1024x768 "WinDisc"), not the desktop being streamed.
+# So this probe has to run inside Session 1, via the same scheduled-task bridge everything else uses.
+DISPLAY_PROBE_PS = r"""
+Add-Type -AssemblyName System.Windows.Forms
+$screens = @([System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
+    [PSCustomObject]@{
+        device  = $_.DeviceName
+        primary = [bool]$_.Primary
+        width   = $_.Bounds.Width
+        height  = $_.Bounds.Height
+    }
+})
+$adapters = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object {
+    [PSCustomObject]@{
+        name    = $_.Name
+        width   = $_.CurrentHorizontalResolution
+        height  = $_.CurrentVerticalResolution
+        refresh = $_.CurrentRefreshRate
+    }
+})
+[PSCustomObject]@{ screens = $screens; adapters = $adapters } |
+    ConvertTo-Json -Compress -Depth 4 |
+    Set-Content -Path "C:\nimbus-display-probe.json" -Encoding UTF8
+"""
+
+DISPLAY_PROBE_RUNNER_PS = f"""
+$probe = "C:\\nimbus-display-probe.ps1"
+$out = "C:\\nimbus-display-probe.json"
+Remove-Item -Path $out -Force -ErrorAction SilentlyContinue
+
+$action = New-ScheduledTaskAction -Execute "powershell.exe" `
+    -Argument "-ExecutionPolicy Bypass -NoProfile -File $probe"
+$principal = New-ScheduledTaskPrincipal -UserId "josh_temple032" -LogonType Interactive -RunLevel Highest
+Register-ScheduledTask -TaskName "NimbusDisplayProbe" -Action $action -Principal $principal -Force | Out-Null
+Start-ScheduledTask -TaskName "NimbusDisplayProbe"
+
+$deadline = 30
+while (((Get-ScheduledTask -TaskName "NimbusDisplayProbe").State -eq "Running") -and ($deadline -gt 0)) {{
+    Start-Sleep -Seconds 1
+    $deadline -= 1
+}}
+Unregister-ScheduledTask -TaskName "NimbusDisplayProbe" -Confirm:$false -ErrorAction SilentlyContinue
+
+Write-Output "{JSON_MARKER}"
+if (Test-Path $out) {{ Get-Content $out -Raw }} else {{ "null" }}
+"""
+
+# Below this the picture is upscaled by the client and looks soft; 1080p is the floor worth having.
+MIN_STREAM_WIDTH, MIN_STREAM_HEIGHT = 1920, 1080
+
+
+def diag_display_primary(session, rep):
+    """Check the resolution of the display Sunshine will actually capture."""
+    try:
+        write_remote_file(session, "C:\\nimbus-display-probe.ps1", DISPLAY_PROBE_PS)
+    except RuntimeError as e:
+        rep.record("display.primary", FAIL, f"could not stage the Session 1 probe: {e}")
+        return
+
+    data, raw, stderr = run_ps_json(session, DISPLAY_PROBE_RUNNER_PS)
+    if not data:
+        rep.record(
+            "display.primary",
+            FAIL,
+            f"Session 1 display probe returned nothing: {(stderr or raw)[:160]}",
+        )
+        return
+
+    screens = as_list(data.get("screens"))
+    adapters = as_list(data.get("adapters"))
+    rep.detail("\n".join(f"  {a.get('name')}: {a.get('width')}x{a.get('height')}@{a.get('refresh')}Hz" for a in adapters))
+
+    primary = next((s for s in screens if s.get("primary")), None)
+    if primary is None:
+        rep.record("display.primary", FAIL, "no primary display reported in Session 1")
+        return
+
+    width, height = primary.get("width") or 0, primary.get("height") or 0
+
+    # Name the adapter driving the primary by matching its mode, so the failure says which display
+    # won rather than just quoting numbers.
+    driver = next(
+        (a.get("name") for a in adapters if a.get("width") == width and a.get("height") == height),
+        None,
+    )
+    on_vdd = "virtual display" in (driver or "").lower()
+    described = f"{width}x{height}" + (f" on {driver}" if driver else "")
+
+    if width < MIN_STREAM_WIDTH or height < MIN_STREAM_HEIGHT:
+        rep.record(
+            "display.primary",
+            FAIL,
+            f"primary display is {described} -- below {MIN_STREAM_WIDTH}x{MIN_STREAM_HEIGHT}, so the "
+            "stream will look low-res. The Virtual Display Driver likely lost the primary slot; "
+            "rerun the SetSessionDefaults task to promote it.",
+            {"primary": primary, "adapters": adapters},
+        )
+    elif not on_vdd:
+        rep.record(
+            "display.primary",
+            WARN,
+            f"primary display is {described} -- not the Virtual Display Driver, which is the one "
+            "tuned for streaming",
+            {"primary": primary, "adapters": adapters},
+        )
+    else:
+        rep.record("display.primary", OK, f"streaming {described}")
+
+
 SUNSHINE_PS = f"""
 $svc = Get-Service -Name SunshineService -ErrorAction SilentlyContinue
 $task = Get-ScheduledTask -TaskName 'SunshineInteractive' -ErrorAction SilentlyContinue
@@ -609,7 +721,10 @@ $devices = $null
 if (Test-Path $statePath) {{
     try {{
         $state = Get-Content $statePath -Raw | ConvertFrom-Json
-        $devices = @($state.root.devices).Count
+        # Sunshine stores paired clients under root.named_devices. Reading root.devices -- which does
+        # not exist -- yielded $null, and @($null).Count is 1 in PowerShell, so this reported exactly
+        # one paired client on a rig that had never been paired.
+        $devices = @($state.root.named_devices | Where-Object {{ $_ }}).Count
     }} catch {{ $devices = $null }}
 }}
 Write-Output "{JSON_MARKER}"
@@ -986,6 +1101,7 @@ def main():
     elif cmd == "check-display":
         if diag_status(session, rep):
             diag_display(session, rep)
+            diag_display_primary(session, rep)
 
     elif cmd == "check-library":
         if diag_status(session, rep):
@@ -1000,6 +1116,7 @@ def main():
             diag_library(session, rep)
             diag_audio(session, rep)
             diag_display(session, rep)
+            diag_display_primary(session, rep)
             diag_sunshine(session, rep)
 
     elif cmd == "logs":
