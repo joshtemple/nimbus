@@ -29,9 +29,10 @@ SYM_SUCCESS = f"{C_GREEN}[✓]{C_RESET}"
 SYM_WARNING = f"{C_YELLOW}[!]{C_RESET}"
 SYM_ERROR = f"{C_RED}[✗]{C_RESET}"
 
-# The Steam Streaming Speakers endpoint. Sunshine must bind this as the default
-# render device or the Moonlight stream is silent.
-STEAM_SPEAKERS_GUID = "{a528e7f6-6760-491b-9142-14296d66b8a7}"
+# Sunshine must bind the Steam Streaming Speakers as the default render device or the Moonlight
+# stream is silent. Identify it by endpoint name: the endpoint GUID is generated per install, so a
+# hardcoded one fails on every VM but the machine it was read off.
+STEAM_SPEAKERS_ENDPOINT = "(steam streaming speakers)"
 
 # Marker used to separate a PowerShell payload's JSON result from any stray host
 # output (Write-Host, warnings) that lands on the same stream.
@@ -374,6 +375,17 @@ WASAPI_CSHARP = textwrap.dedent(
     "@
     Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
     [WASAPIDiag.AudioCheck]::Run()
+
+    # WASAPI exposes only opaque endpoint IDs, and those GUIDs are generated per install -- they are
+    # not stable across VMs. Emit the PnP friendly names alongside so checks can match on the device
+    # rather than on a GUID that changes every bake.
+    Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue | ForEach-Object {
+        # Deliberately not -replace: this payload is a plain (non-raw) Python string, so regex
+        # backslashes would need quadrupling to survive the trip and otherwise reach PowerShell as an
+        # invalid escape plus a dangling one. The endpoint ID is simply the last path segment.
+        $epId = $_.InstanceId.Substring($_.InstanceId.LastIndexOf('\\') + 1)
+        Write-Output ("NAME|" + $epId + "|" + $_.FriendlyName)
+    }
     """
 ).strip()
 
@@ -419,7 +431,7 @@ def diag_audio(session, rep):
         return
 
     stdout, stderr, _ = run_ps(session, f"& '{remote_script}'")
-    endpoints, default_id, errors, notes = [], None, [], []
+    endpoints, default_id, errors, notes, names = [], None, [], [], {}
     enumerated = False
     for line in stdout.splitlines():
         line = line.strip()
@@ -432,6 +444,10 @@ def diag_audio(session, rep):
             default_id = line.split("|", 1)[1]
             if default_id == "none":
                 default_id = None
+        elif line.startswith("NAME|"):
+            parts = line.split("|", 2)
+            if len(parts) == 3:
+                names[parts[1].strip().lower()] = parts[2].strip()
         elif line.startswith("ERR|"):
             errors.append(line.split("|", 1)[1])
         elif line.startswith("NOTE|"):
@@ -462,26 +478,33 @@ def diag_audio(session, rep):
             {"endpoints": []},
         )
 
-    steam_ep = next((e for e in endpoints if STEAM_SPEAKERS_GUID in e["id"].lower()), None)
+    steam_ep = next(
+        (e for e in endpoints if STEAM_SPEAKERS_ENDPOINT in names.get(e["id"].lower(), "").lower()),
+        None,
+    )
     if steam_ep is None:
         rep.record(
             "audio.steam_speakers",
             FAIL,
-            f"Steam Streaming Speakers {STEAM_SPEAKERS_GUID} not present -- stream will be silent",
+            "Steam Streaming Speakers render endpoint not present -- stream will be silent",
         )
     elif steam_ep["state"] != "Active":
         rep.record("audio.steam_speakers", FAIL, f"Steam Streaming Speakers state={steam_ep['state']}")
     else:
         rep.record("audio.steam_speakers", OK, "present and active")
 
-    if default_id and STEAM_SPEAKERS_GUID in default_id.lower():
+    # Match on the parent device, not the endpoint name: the Steam Streaming Microphone also exposes
+    # a render endpoint called plain "Speakers", and binding that one streams silence.
+    default_name = names.get((default_id or "").lower(), "")
+    if default_id and STEAM_SPEAKERS_ENDPOINT in default_name.lower():
         rep.record("audio.default_render", OK, "default render device is Steam Streaming Speakers")
     else:
         rep.record(
             "audio.default_render",
             FAIL,
-            f"default render device is {default_id or 'none'}, expected Steam Streaming Speakers",
-            {"default": default_id},
+            f"default render device is {default_name or default_id or 'none'}, "
+            "expected Speakers (Steam Streaming Speakers)",
+            {"default": default_id, "defaultName": default_name},
         )
 
 
