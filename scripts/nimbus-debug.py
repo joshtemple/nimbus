@@ -104,6 +104,20 @@ def as_list(value):
     return value if isinstance(value, list) else [value]
 
 
+def as_text_list(value):
+    """as_list, but tolerant of PowerShell serializing decorated strings as objects.
+
+    A string carrying note properties (Get-Content attaches ReadCount) round-trips through
+    ConvertTo-Json as a dict, which then blows up any downstream str.join.
+    """
+    items = []
+    for item in as_list(value):
+        if isinstance(item, dict):
+            item = item.get("value", item.get("Value")) or json.dumps(item)
+        items.append(item if isinstance(item, str) else str(item))
+    return items
+
+
 def clean_stderr(text):
     """Drop PowerShell's CLIXML stream when it carries only progress records.
 
@@ -562,8 +576,11 @@ $statePath = "C:\\Program Files\\Sunshine\\config\\sunshine_state.json"
 $conf = if (Test-Path $confPath) {{ (Get-Content $confPath -Raw) }} else {{ $null }}
 $issues = @()
 if (Test-Path $logPath) {{
+    # [string] casting is load-bearing: Get-Content decorates each line with a ReadCount note
+    # property, and ConvertTo-Json then serializes the line as an object rather than a string.
     $issues = @(Get-Content -Path $logPath -Tail 150 |
-        Where-Object {{ $_ -match 'error|fatal|cannot|exception' }})
+        Where-Object {{ $_ -match 'error|fatal|cannot|exception' }} |
+        ForEach-Object {{ [string]$_ }})
 }}
 $devices = $null
 if (Test-Path $statePath) {{
@@ -696,7 +713,7 @@ def diag_sunshine(session, rep):
     else:
         rep.record("sunshine.pairing", OK, f"{paired} paired Moonlight client(s)")
 
-    issues = as_list(data.get("logIssues"))
+    issues = as_text_list(data.get("logIssues"))
     if issues:
         rep.detail("\n".join(issues[-20:]))
         rep.record(
