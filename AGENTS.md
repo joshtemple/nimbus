@@ -95,6 +95,17 @@ progress and so diagnostics can tell the phases apart — never to advertise a h
 9. **The serial console buffer is destroyed when an instance reaches TERMINATED.** You cannot read
    shutdown-script output after stopping. Use the on-disk transcript `C:\nimbus-shutdown.log`
    (survives on the boot disk) by starting the VM again *in the same zone*.
+10. **`nimbus/ready=0` does not mean failure.** Because of rule 7 the startup script writes `0` to
+    both markers as its very first action, then writes the real verdict ~40 s later. Anything that
+    reads `0` as a verdict aborts on *every* boot — `wait_for_rig` and `status` both did. The real
+    verdict is `ready=0` **with `nimbus/boot-seconds` set**, which is published immediately after it.
+11. **Two render endpoints are both named "Speakers".** The Steam Streaming *Microphone* publishes
+    one alongside the Steam Streaming Speakers, so `nircmd setdefaultsounddevice Speakers` was a coin
+    flip — and when the microphone won, Sunshine captured it and the stream was silent. Bind the
+    endpoint by its parent device (`*(Steam Streaming Speakers)*`) and set it via the PolicyConfig
+    COM interface. The endpoint **GUID is generated per install**, so never hardcode one; a
+    hardcoded GUID in `nimbus-debug.py` made the audio checks fail on every VM but the one it was
+    read off.
 
 ## Packer rules
 
@@ -234,3 +245,8 @@ rules were still open. `gcloud compute firewall-rules list` is the source of tru
   verify). A meaningful test needs a game with a save present.
 * **The idle watchdog firing for real.** Its grace period and counter logic were tested directly;
   it has never actually shut a rig down.
+* **The audio-default fix on a cold boot.** `set_default_audio.ps1` was verified end to end on a
+  running rig — the endpoint was deliberately bound to the microphone, then the generated script
+  rebound it correctly — and both generated files parse. What has *not* run is the full path: the
+  startup script emitting it at boot and `SetSessionDefaults` invoking it. Per rule 4 that needs a
+  `terraform apply` and a fresh VM.
