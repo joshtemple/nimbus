@@ -111,7 +111,7 @@ wait_for_rig() {
     local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
     local spin_idx=1
     local last_poll=-10
-    local ready="" library="" phase="Booting Windows and configuring the session"
+    local ready="" library="" boot_seconds="" phase="Booting Windows and configuring the session"
 
     print_status "Preparing your rig. This takes about 5 minutes."
     print_status "Press [Space] to stop waiting and connect early (games may not be mounted yet)."
@@ -123,9 +123,18 @@ wait_for_rig() {
         # Each lookup is a real API call, so poll every 5s rather than every animation frame.
         if (( elapsed - last_poll >= 5 )); then
             last_poll=$elapsed
+            # Read boot-seconds BEFORE ready, because the guest publishes them in the opposite order
+            # (ready first, then boot-seconds) and each lookup is a separate API call a second or two
+            # apart. Reading ready first meant catching it at 0 mid-boot, then seeing boot-seconds
+            # appear moments later, and declaring a healthy rig failed -- observed on a boot that
+            # went on to publish ready=1 at 62s.
+            #
+            # In this order the pairing is sound: if boot-seconds is already set, the verdict was
+            # written before it, so the ready read that follows is the final value.
+            boot_seconds="$(nimbus_boot_seconds)"
             ready="$(nimbus_ready_state)"
 
-            if [[ "$ready" == "0" && -n "$(nimbus_boot_seconds)" ]]; then
+            if [[ "$ready" == "0" && -n "$boot_seconds" ]]; then
                 echo -ne "\r\033[K"
                 print_error "Sunshine is not running in an interactive session -- streaming would show"
                 print_error "a black screen. Inspect with: ${SCRIPT_NAME} debug logs startup"

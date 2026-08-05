@@ -312,6 +312,26 @@ public interface IPolicyConfig
 [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")]
 public class CPolicyConfigClient { }
 
+// [PreserveSig] is required: without it .NET treats the int return as an HRESULT and throws.
+[ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IMMDeviceEnumerator
+{
+    [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr collection);
+    [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+}
+
+[ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IMMDevice
+{
+    [PreserveSig] int Activate(ref Guid iid, int cls, IntPtr p, out IntPtr ppv);
+    [PreserveSig] int OpenPropertyStore(int stgm, out IntPtr props);
+    [PreserveSig] int GetId(out IntPtr id);
+    [PreserveSig] int GetState(out uint state);
+}
+
+[ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+public class MMDeviceEnumerator { }
+
 // The coclass -> interface cast has to happen in C#: PowerShell's cast operator does not perform
 // the COM QueryInterface, so [IPolicyConfig](New-Object CPolicyConfigClient) fails outright.
 public static class AudioDefault
@@ -321,6 +341,21 @@ public static class AudioDefault
         IPolicyConfig config = (IPolicyConfig)(new CPolicyConfigClient());
         return config.SetDefaultEndpoint(deviceId, role);
     }
+
+    // Needed to tell whether the binding actually stuck: Windows promotes a newly arrived endpoint
+    // to default, and the Steam Streaming Microphone's render endpoint arrives alongside the
+    // speakers -- so setting once and walking away silently loses the slot.
+    public static string GetDefault(int role)
+    {
+        IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+        IMMDevice device;
+        if (enumerator.GetDefaultAudioEndpoint(0, role, out device) != 0 || device == null) { return null; }
+        IntPtr idPtr;
+        device.GetId(out idPtr);
+        string id = Marshal.PtrToStringUni(idPtr);
+        Marshal.FreeCoTaskMem(idPtr);
+        return id;
+    }
 }
 "@
 
@@ -328,12 +363,35 @@ if (-not ("AudioDefault" -as [type])) { Add-Type -TypeDefinition $policyConfig }
 
 # eConsole = 0, eMultimedia = 1, eCommunications = 2. Sunshine captures console/multimedia; all
 # three are set so nothing can drift back to the microphone endpoint.
-foreach ($role in 0, 1, 2) {
-    $hr = [AudioDefault]::SetDefault($endpointId, $role)
-    if ($hr -ne 0) { Write-Warning "SetDefaultEndpoint role $role failed (hr=0x$('{0:X8}' -f $hr))" }
+#
+# Setting once is not enough. Windows makes each newly arrived endpoint the default, and the Steam
+# Streaming Microphone publishes its own render endpoint moments after the speakers -- so a single
+# bind is silently overridden and the stream goes out silent. Re-apply until it sticks.
+$bound = $false
+$attempts = 12
+
+while (-not $bound -and $attempts -gt 0) {
+    foreach ($role in 0, 1, 2) {
+        $hr = [AudioDefault]::SetDefault($endpointId, $role)
+        if ($hr -ne 0) { Write-Warning "SetDefaultEndpoint role $role failed (hr=0x$('{0:X8}' -f $hr))" }
+    }
+
+    Start-Sleep -Seconds 5
+    $current = [AudioDefault]::GetDefault(0)
+    if ($current -and $current.ToLower() -eq $endpointId.ToLower()) {
+        # Confirm it survives another moment rather than trusting the read immediately after writing.
+        Start-Sleep -Seconds 5
+        $current = [AudioDefault]::GetDefault(0)
+        $bound = ($current -and $current.ToLower() -eq $endpointId.ToLower())
+    }
+    $attempts -= 1
 }
 
-Write-Host "Default render endpoint bound to $($endpoint.FriendlyName)."
+if ($bound) {
+    Write-Host "Default render endpoint bound to $($endpoint.FriendlyName)."
+} else {
+    Write-Warning "Could not keep $($endpoint.FriendlyName) as the default render endpoint; the stream may be silent."
+}
 '@
 Set-Content -Path $audioScriptPath -Value $audioScriptContent -Force
 
