@@ -891,6 +891,51 @@ $saveSyncTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -
 Register-ScheduledTask -TaskName "NimbusSaveSync" -Action $saveSyncAction -Principal $syncPrincipal -Trigger $saveSyncTrigger -Force | Out-Null
 Write-Host "Game saves will be persisted to GCS within 5 minutes of any change."
 
+# Steam session sync.
+# The shutdown script also backs this up, but that is not sufficient on its own: GCE's shutdown
+# window is short, and an observed teardown uploaded the saves and the Sunshine config and then ran
+# out of time before reaching the Steam block, leaving the session unsaved. Preemption is worse --
+# roughly 30 seconds' notice. Syncing periodically means the login survives either.
+$steamSyncScriptPath = "C:\nimbus\sync-steam-auth.ps1"
+$steamSyncContent = @"
+`$ErrorActionPreference = 'Continue'
+`$steamRoot = "C:\Program Files (x86)\Steam"
+`$zipPath = "C:\temp\steam-auth.zip"
+`$markerFile = "C:\nimbus\.steam-auth-hash"
+
+`$paths = @()
+`$paths += @(Get-ChildItem -Path `$steamRoot -Filter "ssfn*" -File -ErrorAction SilentlyContinue | ForEach-Object { `$_.FullName })
+foreach (`$c in @("`$steamRoot\config\loginusers.vdf", "`$steamRoot\config\config.vdf")) {
+    if (Test-Path `$c) { `$paths += `$c }
+}
+if (`$paths.Count -eq 0) { exit 0 }
+
+# Only upload when something actually changed, so this is nearly free to run every few minutes.
+`$hash = (Get-FileHash -Algorithm MD5 -Path `$paths | ForEach-Object { `$_.Hash }) -join ""
+`$previous = if (Test-Path `$markerFile) { Get-Content `$markerFile -Raw } else { "" }
+if (`$hash -eq `$previous.Trim()) { exit 0 }
+
+if (!(Test-Path "C:\temp")) { New-Item -ItemType Directory -Path "C:\temp" -Force | Out-Null }
+if (Test-Path `$zipPath) { Remove-Item -Force `$zipPath }
+Compress-Archive -Path `$paths -DestinationPath `$zipPath -CompressionLevel Fastest -Force
+
+gcloud storage cp `$zipPath "gs://$BucketName/steam-auth.zip"
+if (`$LASTEXITCODE -eq 0) {
+    Set-Content -Path `$markerFile -Value `$hash -Force
+    Write-Output "[`$(Get-Date -Format 'u')] Synced Steam session (`$hash)."
+}
+Remove-Item -Path `$zipPath -Force -ErrorAction SilentlyContinue
+"@
+Set-Content -Path $steamSyncScriptPath -Value $steamSyncContent -Force
+
+$steamSyncAction = New-ScheduledTaskAction -Execute "powershell.exe" `
+    -Argument "-ExecutionPolicy Bypass -WindowStyle Hidden -File $steamSyncScriptPath"
+$steamSyncTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) `
+    -RepetitionInterval (New-TimeSpan -Minutes 5)
+Register-ScheduledTask -TaskName "NimbusSteamAuthSync" -Action $steamSyncAction -Principal $syncPrincipal `
+    -Trigger $steamSyncTrigger -Force | Out-Null
+Write-Host "Steam session will be persisted to GCS within 5 minutes of any change."
+
 # Idle watchdog.
 # Nothing otherwise stops the rig if the session is abandoned. At ~$0.45/hour of compute plus
 # streaming egress, a VM left overnight costs more than a year of resting spend. Moonlight holds a
