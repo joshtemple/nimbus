@@ -850,15 +850,37 @@ def build_parser():
 
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON results")
 
-    subparsers = parser.add_subparsers(dest="command", required=True, help="Diagnostic subcommand")
-    subparsers.add_parser("all", help="Run the full diagnostic suite")
-    subparsers.add_parser("status", help="Probe baseline status and connectivity")
-    subparsers.add_parser("check-audio", help="Diagnose audio endpoints, services, and WASAPI bindings")
-    subparsers.add_parser("check-display", help="Query display adapters, monitors, and the virtual display driver")
-    subparsers.add_parser("check-sunshine", help="Verify Sunshine runtime, pairing state, and log alerts")
-    subparsers.add_parser("check-library", help="Verify the game library is hydrated and mounted at E:")
+    # `debug all --json` is the form the docs use and the one anyone would reach for, but a
+    # top-level-only flag has to precede the subcommand. Accept it in both positions via a parent
+    # parser. SUPPRESS is load-bearing: with a normal default the subparser would overwrite a
+    # leading --json back to False.
+    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit machine-readable JSON results",
+    )
 
-    log_parser = subparsers.add_parser("logs", help="Fetch remote log tails")
+    subparsers = parser.add_subparsers(dest="command", required=True, help="Diagnostic subcommand")
+    subparsers.add_parser("all", parents=[json_parent], help="Run the full diagnostic suite")
+    subparsers.add_parser("status", parents=[json_parent], help="Probe baseline status and connectivity")
+    subparsers.add_parser(
+        "check-audio", parents=[json_parent], help="Diagnose audio endpoints, services, and WASAPI bindings"
+    )
+    subparsers.add_parser(
+        "check-display",
+        parents=[json_parent],
+        help="Query display adapters, monitors, and the virtual display driver",
+    )
+    subparsers.add_parser(
+        "check-sunshine", parents=[json_parent], help="Verify Sunshine runtime, pairing state, and log alerts"
+    )
+    subparsers.add_parser(
+        "check-library", parents=[json_parent], help="Verify the game library is hydrated and mounted at E:"
+    )
+
+    log_parser = subparsers.add_parser("logs", parents=[json_parent], help="Fetch remote log tails")
     log_parser.add_argument("type", choices=LOG_TYPES, help="Which log to retrieve")
     log_parser.add_argument("--tail", type=int, default=50, help="Trailing lines to show (default: 50)")
 
