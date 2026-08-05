@@ -936,6 +936,24 @@ Register-ScheduledTask -TaskName "NimbusSteamAuthSync" -Action $steamSyncAction 
     -Trigger $steamSyncTrigger -Force | Out-Null
 Write-Host "Steam session will be persisted to GCS within 5 minutes of any change."
 
+# Keep the audio default bound.
+# Windows promotes each newly arrived endpoint to default, and the Steam Streaming Microphone's
+# render endpoint can appear well after the speakers -- late enough that a bind performed at logon,
+# even one that re-applies until it looks stable, is still overridden afterwards. Two cold boots
+# ended up on the microphone this way, which streams silence. Rather than try to win that race at
+# one moment, re-assert it on a schedule: the script is idempotent and costs a COM read when the
+# binding is already correct.
+$audioSyncTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
+    -RepetitionInterval (New-TimeSpan -Minutes 1)
+$audioSyncAction = New-ScheduledTaskAction -Execute "powershell.exe" `
+    -Argument "-ExecutionPolicy Bypass -WindowStyle Hidden -NoProfile -File $audioScriptPath"
+# Interactive, not SYSTEM: the default render device is a per-user setting, so it has to be applied
+# in the session Sunshine is capturing.
+$audioSyncPrincipal = New-ScheduledTaskPrincipal -UserId "josh_temple032" -LogonType Interactive -RunLevel Highest
+Register-ScheduledTask -TaskName "NimbusAudioDefaultSync" -Action $audioSyncAction `
+    -Principal $audioSyncPrincipal -Trigger $audioSyncTrigger -Force | Out-Null
+Write-Host "Default audio endpoint will be re-asserted every minute."
+
 # Idle watchdog.
 # Nothing otherwise stops the rig if the session is abandoned. At ~$0.45/hour of compute plus
 # streaming egress, a VM left overnight costs more than a year of resting spend. Moonlight holds a
