@@ -595,6 +595,30 @@ def diag_display(session, rep):
 # So this probe has to run inside Session 1, via the same scheduled-task bridge everything else uses.
 DISPLAY_PROBE_PS = r"""
 Add-Type -AssemblyName System.Windows.Forms
+
+# Screen.Bounds reports LOGICAL pixels. Under Windows' default 200% scaling on a high-resolution
+# virtual display that halves every number -- 3456x2234 reads as 1728x1117 -- which looks exactly
+# like a rig that lost the primary slot. Declaring DPI awareness first makes Bounds physical, which
+# is what Sunshine actually captures.
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class NimbusDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+    [DllImport("gdi32.dll")] public static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+    public static int Dpi() {
+        IntPtr dc = GetDC(IntPtr.Zero);
+        int dpi = GetDeviceCaps(dc, 88);  // LOGPIXELSX
+        ReleaseDC(IntPtr.Zero, dc);
+        return dpi;
+    }
+}
+"@
+[NimbusDpi]::SetProcessDPIAware() | Out-Null
+$dpi = [NimbusDpi]::Dpi()
+
 $screens = @([System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
     [PSCustomObject]@{
         device  = $_.DeviceName
@@ -611,7 +635,7 @@ $adapters = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinu
         refresh = $_.CurrentRefreshRate
     }
 })
-[PSCustomObject]@{ screens = $screens; adapters = $adapters } |
+[PSCustomObject]@{ screens = $screens; adapters = $adapters; dpi = $dpi } |
     ConvertTo-Json -Compress -Depth 4 |
     Set-Content -Path "C:\nimbus-display-probe.json" -Encoding UTF8
 """
@@ -698,6 +722,28 @@ def diag_display_primary(session, rep):
         )
     else:
         rep.record("display.primary", OK, f"streaming {described}")
+
+    # Scaling does NOT cost sharpness -- Sunshine captures the framebuffer at physical resolution
+    # either way. What it costs is workspace: at 200% a 3456x2234 desktop fits only as much as
+    # 1728x1117 would, which reads as "everything is huge". Reported as a note, not a fault.
+    try:
+        dpi = int(data.get("dpi") or 0)
+    except (TypeError, ValueError):
+        dpi = 0
+
+    if dpi:
+        scale = round(dpi / 96 * 100)
+        if scale > 100:
+            rep.record(
+                "display.scaling",
+                WARN,
+                f"desktop scaling is {scale}% ({dpi} DPI) -- fits only as much as "
+                f"{width * 100 // scale}x{height * 100 // scale} would, so everything renders large. "
+                "Sharpness is unaffected; set scaling to 100% if you want the full workspace.",
+                {"dpi": dpi, "scalePercent": scale},
+            )
+        else:
+            rep.record("display.scaling", OK, f"desktop scaling is {scale}%")
 
 
 SUNSHINE_PS = f"""
