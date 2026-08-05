@@ -155,6 +155,31 @@ wait_for_rig() {
     return 1
 }
 
+# Provision the VM in the first zone with Spot capacity. Terraform is the only path that creates the
+# instance, so both the cold-start and the stockout-migration cases reduce to the same loop.
+# Sets ZONE on success. Returns 1 if every candidate is exhausted.
+provision_in_first_available_zone() {
+    local zones=("$@")
+    local candidate_zone cand_region
+
+    for candidate_zone in "${zones[@]}"; do
+        cand_region="${candidate_zone%-*}"
+        if [[ "$cand_region" != "us-east4" ]]; then
+            print_warning "Zone $candidate_zone is in $cand_region; hydration will bill cross-region GCS egress."
+        fi
+
+        print_status "Attempting to provision VM in zone $candidate_zone..."
+        if (cd "${SCRIPT_DIR}/terraform" && terraform apply -var="zone=$candidate_zone" -var="region=$cand_region" -auto-approve); then
+            print_success "VM provisioned and started in zone $candidate_zone."
+            ZONE="$candidate_zone"
+            return 0
+        fi
+        print_warning "No capacity in $candidate_zone. Trying the next zone..."
+    done
+
+    return 1
+}
+
 usage() {
     echo "Usage: ${SCRIPT_NAME} {start|stop|status|tunnel|debug}"
     echo "  start [--any-region]"
